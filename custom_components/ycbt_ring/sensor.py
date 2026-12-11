@@ -133,6 +133,11 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
+        key="debug_awaiting_finalize",
+        translation_key="debug_awaiting_finalize",
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
         key="ble_source",
         translation_key="ble_source",
         entity_category=EntityCategory.DIAGNOSTIC,

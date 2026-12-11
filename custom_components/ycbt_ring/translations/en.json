@@ -61,6 +61,7 @@
       "debug_sleep_history_bytes": { "name": "Debug sleep history bytes" },
       "debug_sync_ok": { "name": "Debug sync ok" },
       "debug_last_error": { "name": "Debug last error" },
+      "debug_awaiting_finalize": { "name": "Debug awaiting finalize" },
       "ble_source": { "name": "BLE source" },
       "ble_rssi": { "name": "BLE RSSI" },
       "last_sync": { "name": "Last sync" },

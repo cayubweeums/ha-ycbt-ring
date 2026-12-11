@@ -19,6 +19,9 @@ POST_WAKE_BURST_MINUTES = 2
 POST_WAKE_WINDOW_MINUTES = 90
 POST_WAKE_BURST_POLLS = 6
 LONG_RF_GAP_MINUTES = 45
+# Last hour before bedtime_end: denser than flat night interval.
+PRE_WAKE_WINDOW_MINUTES = 60
+PRE_WAKE_BURST_MINUTES = 5
 SERVICE_SYNC_NOW = "sync_now"
 # Skip connect storms when best recent RSSI is below this (dBm).
 MIN_CONNECT_RSSI = -90
@@ -51,6 +54,7 @@ SENSOR_KEYS = (
     "debug_sleep_history_bytes",
     "debug_sync_ok",
     "debug_last_error",
+    "debug_awaiting_finalize",
     "ble_source",
     "ble_rssi",
     "last_sync",
@@ -192,3 +196,62 @@ def format_scanner_rank_log(ranked: list[tuple[str, int]]) -> str:
     if not ranked:
         return "(none)"
     return ", ".join(f"{src}:{rssi}" for src, rssi in ranked)
+
+
+def sleep_fingerprint(data: dict[str, Any] | None) -> tuple[Any, ...]:
+    """Stable tuple for completed-sleep / history rotation detection."""
+    data = data or {}
+    return (
+        data.get("sleep_start"),
+        data.get("sleep_end"),
+        data.get("sleep_duration_hours"),
+        data.get("debug_sleep_history_bytes"),
+        data.get("debug_sleep_session_total"),
+    )
+
+
+def most_recent_hhmm(now: datetime, hhmm: str) -> datetime:
+    """Local datetime of the most recent occurrence of HH:MM (naive local)."""
+    target = parse_hhmm(hhmm)
+    local = now.replace(tzinfo=None) if now.tzinfo is None else now.astimezone().replace(tzinfo=None)
+    candidate = local.replace(hour=target.hour, minute=target.minute, second=0, microsecond=0)
+    if candidate > local:
+        candidate -= timedelta(days=1)
+    return candidate
+
+
+def in_pre_wake_window(
+    now: datetime,
+    bedtime_end: str,
+    *,
+    window_minutes: int = PRE_WAKE_WINDOW_MINUTES,
+) -> bool:
+    """True for window_minutes before bedtime_end while still in the night window."""
+    end = parse_hhmm(bedtime_end)
+    return 0 < _minutes_until(now, end) <= int(window_minutes)
+
+
+def compute_awaiting_finalize(
+    now: datetime,
+    *,
+    bedtime_start: str,
+    bedtime_end: str,
+    sleep_end: datetime | None,
+) -> bool:
+    """True in night/post-wake when completed sleep_end is still before this night's start."""
+    start_t = parse_hhmm(bedtime_start)
+    end_t = parse_hhmm(bedtime_end)
+    watching = in_bedtime_window(now, start_t, end_t) or in_post_wake_window(
+        now, bedtime_end
+    )
+    if not watching:
+        return False
+    night_start = most_recent_hhmm(now, bedtime_start)
+    if sleep_end is None:
+        return True
+    end_local = (
+        sleep_end.replace(tzinfo=None)
+        if sleep_end.tzinfo is None
+        else sleep_end.astimezone().replace(tzinfo=None)
+    )
+    return end_local < night_start

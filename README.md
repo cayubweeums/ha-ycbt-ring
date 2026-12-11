@@ -28,6 +28,7 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
 | Debug sleep * | in-progress / experimental SLEEP fields (`end <= start`) + history byte counts |
 | Debug sync ok / last error | last poll outcome; metrics keep last-good values when a connect/sync fails |
+| Debug awaiting finalize | true overnight/post-wake while completed sleep is still the prior night |
 | BLE source / BLE RSSI | chosen scanner MAC + RSSI from the last connect attempt that resolved a device |
 | Last sync / last sync success | last **successful** poll (partial history still counts as success) |
 | Last sync attempt | every poll try, including BLE miss/connect fail |
@@ -45,15 +46,21 @@ Configure under **Settings → Devices & services → YCBT Ring → Configure**:
 | Night poll interval | 10 min | Faster sync inside the bedtime window |
 | Bedtime start / end | 22:00 / 07:00 | Local HH:MM window (may cross midnight) |
 
-The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak. For **90 minutes after bedtime end** (and for a short burst after a long RF gap / RF-fail recovery) it also densifies to **2 minutes** so a newly finalized night is picked up sooner. Stale GATT service caches that raise characteristic-not-found are cleared once and retried. Before each connect it INFO-logs ranked scanner candidates (`source:rssi`) and skips the connect when the best known RSSI is below **−90 dBm** (avoids 20s timeout storms). Each poll ends with one structured `sync_outcome` INFO line. Setup also logs effective Configure options (`options_persisted=true` once saved via the UI). Use the **Sync now** button (or `ycbt_ring.sync_now`) for a manual poll.
+The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak. The **last 60 minutes before bedtime end** densify to **5 minutes**; for **90 minutes after bedtime end** (and after a long RF gap / RF-fail recovery) it densifies to **2 minutes** so a newly finalized night is picked up sooner. Stale GATT service caches that raise characteristic-not-found are cleared once and retried. Before each connect it INFO-logs ranked scanner candidates (`source:rssi`) and skips the connect when the best known RSSI is below **−90 dBm** (avoids 20s timeout storms). Each poll ends with one structured `sync_outcome` INFO line; a new completed night also emits `new_completed_sleep`. Setup also logs effective Configure options (`options_persisted=true` once saved via the UI). Use the **Sync now** button (or `ycbt_ring.sync_now`) for a manual poll.
 
-For overnight forensics, set the integration logger to debug (INFO already logs full SLEEP hex + every decoded session):
+**TK5-class firmware does not expose in-progress sleep over `0x0504`.** Mid-sleep syncs that succeed still show the prior completed night; the new night appears after finalize/wake. Denser night/pre-wake/post-wake polling is for RF reliability and that catch — not live open-sleep rows.
+
+**Marketplace update:** after a new GitHub release, Marketplace → refresh/install the repo (or WS `marketplace/repository/install`), then **full Home Assistant restart** so the new Python loads. Entry reload alone is not enough.
+
+For overnight forensics, set the integration logger to debug (INFO logs SLEEP summaries + full hex when history changes; DEBUG keeps every TX/RX and unchanged SLEEP blobs). Re-apply after restart if `/config` YAML is not writable:
 
 ```yaml
 logger:
   logs:
     custom_components.ycbt_ring: debug
 ```
+
+HA’s on-screen system log buffer is tiny — use the file logger / download logs when reviewing an overnight run.
 
 ## Development
 
