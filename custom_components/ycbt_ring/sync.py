@@ -224,13 +224,14 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                 elif kind == "HRV" and valid_hrv(last):
                     state["hrv"] = last
                 elif kind == "BLOOD_PRESSURE":
+                    # Live 0x0603 payload: sys@0, dia@1 (dump evidence 75 4e → 117/78).
                     try:
                         b = bytes.fromhex(values[-1]["raw"])
                     except ValueError:
                         continue
-                    if len(b) >= 3 and valid_bp(b[1], b[2]):
-                        state["blood_pressure_systolic"] = b[1]
-                        state["blood_pressure_diastolic"] = b[2]
+                    if len(b) >= 2 and valid_bp(b[0], b[1]):
+                        state["blood_pressure_systolic"] = b[0]
+                        state["blood_pressure_diastolic"] = b[1]
     finally:
         try:
             await client.disconnect()
