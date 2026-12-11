@@ -10,6 +10,8 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -323,6 +325,25 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             sleep_end=sleep_end,
         )
 
+    def async_sync_sw_version(self, firmware: str | None = None) -> None:
+        """Write device-registry sw_version from live 0x0200 (DeviceInfo alone lags)."""
+        fw = firmware if firmware is not None else (self.data or {}).get("firmware")
+        if not fw:
+            return
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_device(
+            identifiers={(DOMAIN, format_mac(self.address))}
+        )
+        if device is None or device.sw_version == str(fw):
+            return
+        registry.async_update_device(device.id, sw_version=str(fw))
+        _LOGGER.info(
+            "device_registry sw_version %s -> %s address=%s",
+            device.sw_version,
+            fw,
+            self.address,
+        )
+
     async def _async_update_data(self) -> dict[str, Any]:
         quick = self._quick_first
         ble_rssi: int | None = None
@@ -405,4 +426,5 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             attempt=success_at,
             success=success_at,
         )
+        self.async_sync_sw_version(data.get("firmware"))
         return data

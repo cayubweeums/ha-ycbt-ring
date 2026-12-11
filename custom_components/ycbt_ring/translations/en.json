@@ -43,6 +43,7 @@
   "entity": {
     "sensor": {
       "battery": { "name": "Battery" },
+      "firmware": { "name": "Firmware" },
       "steps": { "name": "Steps" },
       "heart_rate": { "name": "Heart rate" },
       "spo2": { "name": "SpO₂" },
@@ -70,6 +71,9 @@
     },
     "button": {
       "sync_now": { "name": "Sync now" }
+    },
+    "update": {
+      "firmware": { "name": "Firmware" }
     }
   }
 }
