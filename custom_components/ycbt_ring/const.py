@@ -40,6 +40,8 @@ SENSOR_KEYS = (
     "debug_sync_ok",
     "debug_last_error",
     "last_sync",
+    "last_sync_attempt",
+    "last_sync_success",
 )
 
 

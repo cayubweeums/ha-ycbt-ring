@@ -389,10 +389,30 @@ def self_test():
         "steps": 5000,
         "sleep_duration_hours": 4.1,
         "debug_last_error": "old",
+        "last_sync_success": "earlier",
+        "last_sync": "earlier",
     }
-    partial = {"battery": 100, "last_sync": "now", "debug_last_error": None}
+    partial = {
+        "battery": 100,
+        "last_sync": "now",
+        "last_sync_success": "now",
+        "last_sync_attempt": "now",
+        "debug_last_error": None,
+    }
     merged = merge_sync_state(prior, partial)
     assert merged["battery"] == 100
     assert merged["steps"] == 5000
     assert merged["sleep_duration_hours"] == 4.1
     assert merged["debug_last_error"] is None
+    assert merged["last_sync_success"] == "now"
+    # Failure overlay advances attempt only — success timestamps stay from prior.
+    fail_overlay = {
+        "debug_sync_ok": False,
+        "debug_last_error": "timeout",
+        "last_sync_attempt": "later",
+    }
+    kept = merge_sync_state(merged, fail_overlay)
+    assert kept["last_sync_success"] == "now"
+    assert kept["last_sync"] == "now"
+    assert kept["last_sync_attempt"] == "later"
+    assert kept["steps"] == 5000

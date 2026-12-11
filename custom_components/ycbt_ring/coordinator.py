@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
@@ -92,18 +92,25 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self.update_interval = new_interval
 
-    def _last_good_failure(self, err: BaseException) -> dict[str, Any] | None:
-        """Return prior data marked failed, or None when there is nothing to keep."""
-        if not self.data:
-            return None
-        failed = dict(self.data)
+    def _failure_snapshot(self, err: BaseException) -> dict[str, Any]:
+        """Mark failure; keep last-good metrics when present (soft-fail even on first poll)."""
+        failed = dict(self.data or {})
         failed["debug_sync_ok"] = False
         failed["debug_last_error"] = str(err)[:240]
-        _LOGGER.warning(
-            "keeping last-good for %s after fail: %s",
-            self.address,
-            failed["debug_last_error"],
-        )
+        failed["last_sync_attempt"] = datetime.now(timezone.utc)
+        # Do not touch last_sync / last_sync_success — those stay at last success only.
+        if self.data:
+            _LOGGER.warning(
+                "keeping last-good for %s after fail: %s",
+                self.address,
+                failed["debug_last_error"],
+            )
+        else:
+            _LOGGER.warning(
+                "soft-fail first/empty sync for %s: %s",
+                self.address,
+                failed["debug_last_error"],
+            )
         return failed
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -116,10 +123,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"Ring {self.address} not seen by any Bluetooth adapter/proxy. "
                 "Walk nearer a proxy or wait for an advertisement."
             )
-            kept = self._last_good_failure(err)
-            if kept is not None:
-                return kept
-            raise err
+            return self._failure_snapshot(err)
 
         _LOGGER.info(
             "connect attempt address=%s name=%s rssi=%s source=%s",
@@ -140,10 +144,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except Exception as err:
             self._apply_schedule()
-            kept = self._last_good_failure(err)
-            if kept is not None:
-                return kept
-            raise UpdateFailed(f"Connect failed: {err}") from err
+            return self._failure_snapshot(err)
 
         quick = self._quick_first
         self._quick_first = False
@@ -152,13 +153,15 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             _LOGGER.exception("Sync failed for %s", self.address)
             self._apply_schedule()
-            kept = self._last_good_failure(err)
-            if kept is not None:
-                return kept
-            raise UpdateFailed(f"Sync failed: {err}") from err
+            return self._failure_snapshot(err)
 
         self._apply_schedule()
         data = merge_sync_state(self.data, fresh)
         data["debug_sync_ok"] = True
         data["debug_last_error"] = None
+        # last_sync from collect_metrics is the success timestamp; mirror it.
+        success_at = data.get("last_sync") or datetime.now(timezone.utc)
+        data["last_sync"] = success_at
+        data["last_sync_success"] = success_at
+        data["last_sync_attempt"] = success_at
         return data

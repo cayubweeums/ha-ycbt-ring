@@ -61,7 +61,9 @@
       "debug_sleep_history_bytes": { "name": "Debug sleep history bytes" },
       "debug_sync_ok": { "name": "Debug sync ok" },
       "debug_last_error": { "name": "Debug last error" },
-      "last_sync": { "name": "Last sync" }
+      "last_sync": { "name": "Last sync" },
+      "last_sync_attempt": { "name": "Last sync attempt" },
+      "last_sync_success": { "name": "Last sync success" }
     }
   }
 }
