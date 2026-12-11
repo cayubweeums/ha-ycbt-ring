@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+
+import voluptuous as vol
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import config_validation as cv
 
 from .const import (
     CONF_ADDRESS,
@@ -17,12 +22,21 @@ from .const import (
     DEFAULT_NIGHT_SCAN_INTERVAL_MIN,
     DEFAULT_SCAN_INTERVAL_MIN,
     DOMAIN,
+    SERVICE_SYNC_NOW,
 )
 from .coordinator import YcbtRingCoordinator
 
-PLATFORMS = [Platform.SENSOR]
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS = [Platform.SENSOR, Platform.BUTTON]
 
 type YcbtConfigEntry = ConfigEntry[YcbtRingCoordinator]
+
+SYNC_NOW_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entry_id"): cv.string,
+    }
+)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: YcbtConfigEntry) -> bool:
@@ -49,6 +63,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: YcbtConfigEntry) -> bool
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    if not hass.services.has_service(DOMAIN, SERVICE_SYNC_NOW):
+
+        async def _async_sync_now(call: ServiceCall) -> None:
+            entry_id = call.data.get("entry_id")
+            targets: list[YcbtConfigEntry] = []
+            if entry_id:
+                target = hass.config_entries.async_get_entry(entry_id)
+                if target and target.domain == DOMAIN and target.runtime_data:
+                    targets.append(target)  # type: ignore[arg-type]
+            else:
+                targets = [
+                    e  # type: ignore[misc]
+                    for e in hass.config_entries.async_entries(DOMAIN)
+                    if getattr(e, "runtime_data", None) is not None
+                ]
+            if not targets:
+                _LOGGER.warning("sync_now: no loaded YCBT Ring entries matched")
+                return
+            for target in targets:
+                await target.runtime_data.async_request_refresh()
+
+        hass.services.async_register(
+            DOMAIN, SERVICE_SYNC_NOW, _async_sync_now, schema=SYNC_NOW_SCHEMA
+        )
+
     return True
 
 
@@ -57,4 +97,7 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: YcbtConfigEntry) -> bool:
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok and not hass.config_entries.async_entries(DOMAIN):
+        hass.services.async_remove(DOMAIN, SERVICE_SYNC_NOW)
+    return unload_ok

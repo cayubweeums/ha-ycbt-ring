@@ -14,6 +14,12 @@ DEFAULT_BEDTIME_END = "07:00"
 # After RF miss/connect/sync fail: retry sooner for a few polls, then resume day/night.
 RF_BACKOFF_MINUTES = 2
 RF_BACKOFF_MAX_STREAK = 5
+# After bedtime_end / long RF gap: denser polls to catch finalized sleep.
+POST_WAKE_BURST_MINUTES = 2
+POST_WAKE_WINDOW_MINUTES = 90
+POST_WAKE_BURST_POLLS = 6
+LONG_RF_GAP_MINUTES = 45
+SERVICE_SYNC_NOW = "sync_now"
 
 CONF_ADDRESS = "address"
 CONF_SCAN_INTERVAL = "scan_interval"
@@ -129,3 +135,29 @@ def next_poll_minutes_after_outcome(
     if streak <= max_streak:
         return max(1, int(backoff_minutes)), streak
     return max(1, int(schedule_minutes)), streak
+
+
+def minutes_since_hhmm(now: datetime, hhmm: str) -> int:
+    """Whole minutes since the most recent occurrence of HH:MM (0 if exact)."""
+    target = parse_hhmm(hhmm)
+    local = now.replace(tzinfo=None) if now.tzinfo is None else now.astimezone().replace(tzinfo=None)
+    candidate = local.replace(hour=target.hour, minute=target.minute, second=0, microsecond=0)
+    if candidate > local:
+        candidate -= timedelta(days=1)
+    return max(0, int((local - candidate).total_seconds() // 60))
+
+
+def in_post_wake_window(
+    now: datetime,
+    bedtime_end: str,
+    *,
+    window_minutes: int = POST_WAKE_WINDOW_MINUTES,
+) -> bool:
+    """True for window_minutes after bedtime_end (local clock)."""
+    return minutes_since_hhmm(now, bedtime_end) < int(window_minutes)
+
+
+def is_gatt_characteristic_missing(err: BaseException) -> bool:
+    """True when Bleak reports a missing GATT characteristic (stale service cache)."""
+    text = f"{type(err).__name__}: {err}".lower()
+    return "characteristic" in text and "not found" in text

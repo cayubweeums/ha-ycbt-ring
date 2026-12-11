@@ -64,6 +64,9 @@
       "last_sync": { "name": "Last sync" },
       "last_sync_attempt": { "name": "Last sync attempt" },
       "last_sync_success": { "name": "Last sync success" }
+    },
+    "button": {
+      "sync_now": { "name": "Sync now" }
     }
   }
 }

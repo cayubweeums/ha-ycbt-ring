@@ -1,0 +1,11 @@
+sync_now:
+  name: Sync now
+  description: Request an immediate Bluetooth sync for one or all configured rings.
+  fields:
+    entry_id:
+      name: Config entry
+      description: Optional config entry id; omit to sync every YCBT Ring entry.
+      required: false
+      selector:
+        config_entry:
+          integration: ycbt_ring

@@ -19,8 +19,13 @@ from .const import (
     DEFAULT_NIGHT_SCAN_INTERVAL_MIN,
     DEFAULT_SCAN_INTERVAL_MIN,
     DOMAIN,
+    LONG_RF_GAP_MINUTES,
+    POST_WAKE_BURST_MINUTES,
+    POST_WAKE_BURST_POLLS,
     RF_BACKOFF_MAX_STREAK,
     RF_BACKOFF_MINUTES,
+    in_post_wake_window,
+    is_gatt_characteristic_missing,
     merge_sync_state,
     next_poll_minutes_after_outcome,
     resolve_scan_interval_minutes,
@@ -53,6 +58,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # First refresh stays under setup timeout: history+battery (+ history vitals); live next poll.
         self._quick_first = True
         self._rf_fail_streak = 0
+        self._burst_remaining = 0
         minutes, night = resolve_scan_interval_minutes(
             dt_util.now(),
             day_minutes=self.day_minutes,
@@ -68,7 +74,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         _LOGGER.info(
             "poll schedule day=%sm night=%sm window=%s-%s initial=%sm night_active=%s "
-            "rf_backoff=%sm x%s",
+            "rf_backoff=%sm x%s post_wake=%sm/%sm",
             self.day_minutes,
             self.night_minutes,
             self.bedtime_start,
@@ -77,40 +83,58 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             night,
             RF_BACKOFF_MINUTES,
             RF_BACKOFF_MAX_STREAK,
+            POST_WAKE_BURST_MINUTES,
+            POST_WAKE_BURST_POLLS,
         )
 
     def _apply_schedule(self, *, failed: bool, now: datetime | None = None) -> None:
-        """Set update_interval from day/night, with temporary short RF backoff on fail."""
+        """Set update_interval from day/night, RF backoff, and post-wake burst."""
+        now = now or dt_util.now()
         schedule_minutes, night = resolve_scan_interval_minutes(
-            now or dt_util.now(),
+            now,
             day_minutes=self.day_minutes,
             night_minutes=self.night_minutes,
             bedtime_start=self.bedtime_start,
             bedtime_end=self.bedtime_end,
         )
+        prev_streak = self._rf_fail_streak
         minutes, self._rf_fail_streak = next_poll_minutes_after_outcome(
             success=not failed,
             fail_streak=self._rf_fail_streak,
             schedule_minutes=schedule_minutes,
         )
+        reason = "schedule"
+        if failed and self._rf_fail_streak <= RF_BACKOFF_MAX_STREAK:
+            reason = f"rf_backoff streak={self._rf_fail_streak}/{RF_BACKOFF_MAX_STREAK}"
+        elif not failed:
+            if prev_streak > 0:
+                self._burst_remaining = max(self._burst_remaining, POST_WAKE_BURST_POLLS)
+            last_ok = (self.data or {}).get("last_sync_success")
+            if isinstance(last_ok, datetime):
+                gap_m = (
+                    datetime.now(timezone.utc) - last_ok.astimezone(timezone.utc)
+                ).total_seconds() / 60
+                if gap_m >= LONG_RF_GAP_MINUTES:
+                    self._burst_remaining = max(
+                        self._burst_remaining, POST_WAKE_BURST_POLLS
+                    )
+            if in_post_wake_window(now, self.bedtime_end):
+                minutes = min(minutes, POST_WAKE_BURST_MINUTES)
+                reason = "post_wake_window"
+            elif self._burst_remaining > 0:
+                minutes = min(minutes, POST_WAKE_BURST_MINUTES)
+                self._burst_remaining -= 1
+                reason = f"post_wake_burst left={self._burst_remaining}"
+
         new_interval = timedelta(minutes=minutes)
         if self.update_interval != new_interval:
-            if failed and self._rf_fail_streak <= RF_BACKOFF_MAX_STREAK:
-                _LOGGER.info(
-                    "poll interval -> %sm (rf_backoff streak=%s/%s)",
-                    minutes,
-                    self._rf_fail_streak,
-                    RF_BACKOFF_MAX_STREAK,
-                )
-            else:
-                _LOGGER.info(
-                    "poll interval -> %sm (night_active=%s window=%s-%s rf_streak=%s)",
-                    minutes,
-                    night,
-                    self.bedtime_start,
-                    self.bedtime_end,
-                    self._rf_fail_streak,
-                )
+            _LOGGER.info(
+                "poll interval -> %sm (%s night_active=%s rf_streak=%s)",
+                minutes,
+                reason,
+                night,
+                self._rf_fail_streak,
+            )
             self.update_interval = new_interval
 
     def _failure_snapshot(self, err: BaseException) -> dict[str, Any]:
@@ -134,18 +158,15 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         return failed
 
-    async def _async_update_data(self) -> dict[str, Any]:
+    async def _connect(self):
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
         if ble_device is None:
-            self._apply_schedule(failed=True)
-            err = UpdateFailed(
+            raise UpdateFailed(
                 f"Ring {self.address} not seen by any Bluetooth adapter/proxy. "
                 "Walk nearer a proxy or wait for an advertisement."
             )
-            return self._failure_snapshot(err)
-
         _LOGGER.info(
             "connect attempt address=%s name=%s rssi=%s source=%s",
             self.address,
@@ -153,16 +174,45 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             getattr(ble_device, "rssi", None),
             getattr(ble_device, "source", None),
         )
+        return await establish_connection(
+            BleakClientWithServiceCache,
+            ble_device,
+            self.device_name or self.address,
+            max_attempts=4,
+            ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
+                self.hass, self.address, connectable=True
+            ),
+        )
+
+    async def _collect_with_gatt_retry(self, client: Any, *, quick: bool) -> dict[str, Any]:
+        """collect_metrics once; on missing characteristic clear cache and retry once."""
         try:
-            client = await establish_connection(
-                BleakClientWithServiceCache,
-                ble_device,
-                self.device_name or self.address,
-                max_attempts=4,
-                ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
-                    self.hass, self.address, connectable=True
-                ),
+            return await collect_metrics(client, quick=quick)
+        except Exception as err:
+            if not is_gatt_characteristic_missing(err):
+                raise
+            clear = getattr(client, "clear_cache", None)
+            if clear is None:
+                raise
+            _LOGGER.warning(
+                "characteristic missing for %s; clearing GATT cache and retrying once: %s",
+                self.address,
+                err,
             )
+            try:
+                await clear()
+            except Exception:
+                _LOGGER.exception("clear_cache failed for %s", self.address)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            client = await self._connect()
+            return await collect_metrics(client, quick=quick)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        try:
+            client = await self._connect()
         except Exception as err:
             self._apply_schedule(failed=True)
             return self._failure_snapshot(err)
@@ -170,7 +220,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         quick = self._quick_first
         self._quick_first = False
         try:
-            fresh = await collect_metrics(client, quick=quick)
+            fresh = await self._collect_with_gatt_retry(client, quick=quick)
         except Exception as err:
             _LOGGER.exception("Sync failed for %s", self.address)
             self._apply_schedule(failed=True)

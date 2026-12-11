@@ -382,7 +382,15 @@ def self_test():
     assert completed_only["debug_sleep_start"] is None
     assert completed_only["debug_sleep_extra"] == {}
     # Partial sync overlay keeps prior sleep/steps when fresh omits them.
-    from .const import merge_sync_state, next_poll_minutes_after_outcome
+    from datetime import datetime
+
+    from .const import (
+        in_post_wake_window,
+        is_gatt_characteristic_missing,
+        merge_sync_state,
+        minutes_since_hhmm,
+        next_poll_minutes_after_outcome,
+    )
 
     mins, streak = next_poll_minutes_after_outcome(
         success=False, fail_streak=0, schedule_minutes=30
@@ -396,6 +404,14 @@ def self_test():
         success=True, fail_streak=6, schedule_minutes=10
     )
     assert mins == 10 and streak == 0
+    assert is_gatt_characteristic_missing(
+        Exception("Characteristic be940001-… was not found!")
+    )
+    assert not is_gatt_characteristic_missing(Exception("connection timeout"))
+    morning = datetime(2026, 12, 11, 7, 30)
+    assert in_post_wake_window(morning, "07:00")
+    assert minutes_since_hhmm(morning, "07:00") == 30
+    assert not in_post_wake_window(datetime(2026, 12, 11, 10, 0), "07:00")
 
     prior = {
         "battery": 80,
