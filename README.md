@@ -24,7 +24,7 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | --- | --- |
 | Battery | deviceInfo |
 | Steps | history ALL |
-| Heart rate / SpO₂ / BP / HRV | live measure |
+| Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
 | Last sync | coordinator |
 
 Sleep history is intentionally deferred until SLEEP pulls are reliable on your link.

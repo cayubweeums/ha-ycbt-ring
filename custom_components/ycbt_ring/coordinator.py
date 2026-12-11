@@ -37,7 +37,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.address = address.upper()
         self.device_name = name
-        # First refresh stays under setup timeout: history+battery only; live vitals next poll.
+        # First refresh stays under setup timeout: history+battery (+ history vitals); live next poll.
         self._quick_first = True
 
     async def _async_update_data(self) -> dict[str, Any]:

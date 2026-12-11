@@ -34,14 +34,40 @@ from .ycbt_protocol import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# Keep coordinator under a few minutes: skip SLEEP/BODY/SPO2 history + STRESS live.
-HISTORY_FOR_SENSORS = ("ALL", "SPORT", "HEART", "BLOOD")
-# HRV live window is ~105s — keep optional later; proven vitals first.
-LIVE_FOR_SENSORS = ("HEART_RATE", "BLOOD_PRESSURE", "SPO2")
+# ALL first (coarse vitals), then dedicated types overwrite. Skip SLEEP/STRESS.
+HISTORY_FOR_SENSORS = ("ALL", "SPORT", "HEART", "BLOOD", "SPO2", "BODY")
+# Live overrides history. HRV live (~105s) only when BODY/ALL did not fill it.
+LIVE_FOR_SENSORS = ("HEART_RATE", "BLOOD_PRESSURE", "SPO2", "HRV")
+
+
+def _apply_history_vitals(state: dict[str, Any], name: str, decoded: dict[str, Any]) -> None:
+    """Orbit-like: seed sensors from last valid history sample (live may overwrite)."""
+    last = decoded.get("last_valid") or {}
+    if name == "ALL":
+        for key in (
+            "heart_rate",
+            "spo2",
+            "hrv",
+            "blood_pressure_systolic",
+            "blood_pressure_diastolic",
+        ):
+            if key not in state and key in last:
+                state[key] = last[key]
+    elif name == "HEART" and "value" in last:
+        state["heart_rate"] = last["value"]
+    elif name == "SPO2" and "value" in last:
+        state["spo2"] = last["value"]
+    elif name == "BLOOD" and "sys" in last and "dia" in last:
+        state["blood_pressure_systolic"] = last["sys"]
+        state["blood_pressure_diastolic"] = last["dia"]
+        if "hr" in last and valid_hr(last["hr"]):
+            state["heart_rate"] = last["hr"]
+    elif name == "BODY" and "hrv" in last:
+        state["hrv"] = last["hrv"]
 
 
 async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]:
-    """Read battery/steps (+ live vitals unless quick) through the connected client."""
+    """Read battery/steps/history vitals (+ live override unless quick)."""
     state: dict[str, Any] = {}
     replies: asyncio.Queue[bytes] = asyncio.Queue()
     pending: list[tuple[int, bytes]] = []
@@ -179,6 +205,7 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                 all_totals.extend(decoded_hist.get("steps_day_totals") or [])
             elif name == "SPORT":
                 sport_buckets.extend(decoded_hist.get("sport_buckets") or [])
+            _apply_history_vitals(state, name, decoded_hist)
 
         if all_totals or sport_buckets:
             state["steps"] = daily_steps(
@@ -187,6 +214,9 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
 
         if not quick:
             for kind in LIVE_FOR_SENSORS:
+                # Skip expensive HRV live when BODY/ALL history already filled it.
+                if kind == "HRV" and "hrv" in state:
+                    continue
                 mtype = MEASURE_TYPES[kind]
                 live_type = LIVE_FRAMES[kind]
                 typical = MEASURE_TYPICAL_S[kind]

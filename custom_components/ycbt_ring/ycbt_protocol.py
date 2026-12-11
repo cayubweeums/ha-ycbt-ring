@@ -157,28 +157,59 @@ def decode_history(name: str, data: bytes):
             out["first"] = recs[0] if recs else None
             out["last"] = recs[-1] if recs else None
             out["all_valid"] = all(r["valid"] for r in recs) if recs else None
+            for r in reversed(recs):
+                if r["valid"]:
+                    out["last_valid"] = {"value": r["value"], "t": r["t"]}
+                    break
         elif name == "ALL":
             # 20-byte records: ts@0, steps_day_total u16@4, hr@6, sys@7, dia@8, spo2@9, resp@10, hrv@11
             recs = []
             totals: list[tuple[datetime, int]] = []
+            last_valid: dict = {}
             for o in range(0, len(data), 20):
                 if o + 20 > len(data):
                     break
                 ts = int.from_bytes(data[o:o + 4], "little")
                 steps = data[o + 4] | (data[o + 5] << 8)
+                hr, sys, dia = data[o + 6], data[o + 7], data[o + 8]
+                spo2, resp, hrv = data[o + 9], data[o + 10], data[o + 11]
                 inst = ring_instant(ts)
                 if inst is not None:
                     totals.append((inst, steps))
                 recs.append({"t": ring_time(ts), "steps_day_total": steps,
-                             "hr": data[o + 6], "spo2": data[o + 9], "resp": data[o + 10], "hrv": data[o + 11]})
+                             "hr": hr, "sys": sys, "dia": dia,
+                             "spo2": spo2, "resp": resp, "hrv": hrv})
+            # Walk newest→oldest so each metric keeps its last valid sample.
+            for r in reversed(recs):
+                if "heart_rate" not in last_valid and valid_hr(r["hr"]):
+                    last_valid["heart_rate"] = r["hr"]
+                if "spo2" not in last_valid and valid_spo2(r["spo2"]):
+                    last_valid["spo2"] = r["spo2"]
+                if "hrv" not in last_valid and valid_hrv(r["hrv"]):
+                    last_valid["hrv"] = r["hrv"]
+                if "blood_pressure_systolic" not in last_valid and valid_bp(r["sys"], r["dia"]):
+                    last_valid["blood_pressure_systolic"] = r["sys"]
+                    last_valid["blood_pressure_diastolic"] = r["dia"]
             out["records"] = len(recs)
             out["sample_first_last"] = [recs[0], recs[-1]] if recs else None
             out["steps_day_totals"] = totals
+            if last_valid:
+                out["last_valid"] = last_valid
         elif name == "BODY":
-            # 28-byte records: ts@0, hrv u8@6, stress u8@8
-            n = len(data) // 28
-            out["records"] = n
-            out["note"] = "hrv/stress bytes present per Decoders.kt BODY layout" if n else None
+            # 28-byte records: ts@0, hrv u8@6, stress u8@8 (Decoders.kt BODY)
+            recs = []
+            for o in range(0, len(data), 28):
+                if o + 28 > len(data):
+                    break
+                ts = int.from_bytes(data[o:o + 4], "little")
+                hrv, stress = data[o + 6], data[o + 8]
+                recs.append({"t": ring_time(ts), "hrv": hrv, "stress": stress,
+                             "valid": valid_hrv(hrv)})
+            out["records"] = len(recs)
+            for r in reversed(recs):
+                if r["valid"]:
+                    out["last_valid"] = {"hrv": r["hrv"], "t": r["t"]}
+                    break
         elif name == "SPORT":
             # 14-byte activity buckets (start, end, steps u16@8, dist u16@10, kcal u16@12)
             buckets: list[tuple[datetime, int]] = []
@@ -201,6 +232,10 @@ def decode_history(name: str, data: bytes):
                 recs.append({"t": ring_time(ts), "sys": s, "dia": d, "hr": h, "valid": valid_bp(s, d)})
             out["records"] = len(recs)
             out["first_last"] = [recs[0], recs[-1]] if recs else None
+            for r in reversed(recs):
+                if r["valid"]:
+                    out["last_valid"] = {"sys": r["sys"], "dia": r["dia"], "hr": r["hr"], "t": r["t"]}
+                    break
     except Exception as e:  # decode is best-effort; raw hex already logged
         out["decode_error"] = f"{type(e).__name__}: {e}"
     return out
@@ -242,3 +277,19 @@ def self_test():
     # After local midnight, yesterday's totals fall outside the carryover window.
     next_day = datetime(2026, 12, 11, 0, 20, tzinfo=ZONE)
     assert daily_steps(all_totals=totals, sport_buckets=buckets, now=next_day) == 0
+    # last_valid: trailing invalid must not wipe the previous good sample.
+    heart = bytes([0, 0, 0, 1, 0, 72, 0, 0, 0, 2, 0, 0])  # valid 72, then invalid 0
+    assert decode_history("HEART", heart)["last_valid"]["value"] == 72
+    spo2 = bytes([0, 0, 0, 1, 0, 97, 0, 0, 0, 2, 0, 50])  # valid 97, then invalid 50
+    assert decode_history("SPO2", spo2)["last_valid"]["value"] == 97
+    blood = bytes([0, 0, 0, 1, 0, 120, 80, 70, 0, 0, 0, 2, 0, 40, 90, 60])  # valid then invalid BP
+    assert decode_history("BLOOD", blood)["last_valid"]["sys"] == 120
+    body = bytearray(28 * 2)
+    body[6], body[8] = 42, 3
+    body[28 + 6] = 0  # trailing invalid hrv
+    assert decode_history("BODY", bytes(body))["last_valid"]["hrv"] == 42
+    all20 = bytearray(40)
+    all20[6], all20[7], all20[8], all20[9], all20[11] = 65, 118, 76, 96, 55
+    # second record zeros vitals — last_valid must keep first
+    assert decode_history("ALL", bytes(all20))["last_valid"]["heart_rate"] == 65
+    assert decode_history("ALL", bytes(all20))["last_valid"]["hrv"] == 55
