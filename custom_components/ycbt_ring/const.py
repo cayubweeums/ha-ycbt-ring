@@ -20,6 +20,9 @@ POST_WAKE_WINDOW_MINUTES = 90
 POST_WAKE_BURST_POLLS = 6
 LONG_RF_GAP_MINUTES = 45
 SERVICE_SYNC_NOW = "sync_now"
+# Skip connect storms when best recent RSSI is below this (dBm).
+MIN_CONNECT_RSSI = -90
+NO_RSSI_VALUE = -127
 
 CONF_ADDRESS = "address"
 CONF_SCAN_INTERVAL = "scan_interval"
@@ -48,6 +51,8 @@ SENSOR_KEYS = (
     "debug_sleep_history_bytes",
     "debug_sync_ok",
     "debug_last_error",
+    "ble_source",
+    "ble_rssi",
     "last_sync",
     "last_sync_attempt",
     "last_sync_success",
@@ -161,3 +166,29 @@ def is_gatt_characteristic_missing(err: BaseException) -> bool:
     """True when Bleak reports a missing GATT characteristic (stale service cache)."""
     text = f"{type(err).__name__}: {err}".lower()
     return "characteristic" in text and "not found" in text
+
+
+def rank_scanner_rows(
+    rows: list[tuple[str, int | None]],
+    *,
+    no_rssi: int = NO_RSSI_VALUE,
+) -> list[tuple[str, int]]:
+    """Sort (source, rssi) strongest-first; missing RSSI sorts as no_rssi."""
+    scored = [(src, int(rssi) if rssi is not None else no_rssi) for src, rssi in rows]
+    return sorted(scored, key=lambda item: item[1], reverse=True)
+
+
+def is_rssi_too_weak(
+    rssi: int | None,
+    *,
+    min_rssi: int = MIN_CONNECT_RSSI,
+) -> bool:
+    """True when a known RSSI is below the connect gate (unknown RSSI is not gated)."""
+    return rssi is not None and int(rssi) < int(min_rssi)
+
+
+def format_scanner_rank_log(ranked: list[tuple[str, int]]) -> str:
+    """Compact 'source:rssi, …' for one INFO line."""
+    if not ranked:
+        return "(none)"
+    return ", ".join(f"{src}:{rssi}" for src, rssi in ranked)

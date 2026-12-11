@@ -50,6 +50,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: YcbtConfigEntry) -> bool
     night = opts.get(CONF_NIGHT_SCAN_INTERVAL, DEFAULT_NIGHT_SCAN_INTERVAL_MIN)
     bedtime_start = opts.get(CONF_BEDTIME_START, DEFAULT_BEDTIME_START)
     bedtime_end = opts.get(CONF_BEDTIME_END, DEFAULT_BEDTIME_END)
+    _LOGGER.info(
+        "effective options address=%s day=%sm night=%sm bedtime=%s-%s "
+        "options_persisted=%s",
+        address,
+        day,
+        night,
+        bedtime_start,
+        bedtime_end,
+        bool(opts),
+    )
     coordinator = YcbtRingCoordinator(
         hass,
         address=address,
