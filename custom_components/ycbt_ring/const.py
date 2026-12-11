@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta
+from typing import Any
 
 DOMAIN = "ycbt_ring"
 DEFAULT_NAME = "YCBT Ring"
@@ -36,8 +37,21 @@ SENSOR_KEYS = (
     "debug_sleep_in_progress_count",
     "debug_sleep_session_total",
     "debug_sleep_history_bytes",
+    "debug_sync_ok",
+    "debug_last_error",
     "last_sync",
 )
+
+
+def merge_sync_state(previous: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
+    """Overlay keys present in new onto previous.
+
+    Absent keys keep last-good values so partial/quick syncs do not blank metrics.
+    Explicit None in new clears a key (e.g. debug_last_error after success).
+    """
+    merged = dict(previous or {})
+    merged.update(new)
+    return merged
 
 
 def parse_hhmm(value: str) -> time:

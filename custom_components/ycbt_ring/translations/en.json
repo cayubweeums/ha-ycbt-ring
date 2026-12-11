@@ -59,6 +59,8 @@
       "debug_sleep_in_progress_count": { "name": "Debug sleep in-progress count" },
       "debug_sleep_session_total": { "name": "Debug sleep session total" },
       "debug_sleep_history_bytes": { "name": "Debug sleep history bytes" },
+      "debug_sync_ok": { "name": "Debug sync ok" },
+      "debug_last_error": { "name": "Debug last error" },
       "last_sync": { "name": "Last sync" }
     }
   }
