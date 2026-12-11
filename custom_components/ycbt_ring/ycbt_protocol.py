@@ -382,8 +382,6 @@ def self_test():
     assert completed_only["debug_sleep_start"] is None
     assert completed_only["debug_sleep_extra"] == {}
     # Partial sync overlay keeps prior sleep/steps when fresh omits them.
-    from datetime import datetime
-
     from .const import (
         in_post_wake_window,
         is_gatt_characteristic_missing,
