@@ -28,6 +28,7 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
 | Debug sleep * | in-progress / experimental SLEEP fields (`end <= start`) + history byte counts |
 | Debug sync ok / last error | last poll outcome; metrics keep last-good values when a connect/sync fails |
+| BLE source / BLE RSSI | chosen scanner MAC + RSSI from the last connect attempt that resolved a device |
 | Last sync / last sync success | last **successful** poll (partial history still counts as success) |
 | Last sync attempt | every poll try, including BLE miss/connect fail |
 | Sync now (button) | manual coordinator refresh (`ycbt_ring.sync_now` service too) |
@@ -44,7 +45,7 @@ Configure under **Settings → Devices & services → YCBT Ring → Configure**:
 | Night poll interval | 10 min | Faster sync inside the bedtime window |
 | Bedtime start / end | 22:00 / 07:00 | Local HH:MM window (may cross midnight) |
 
-The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak. For **90 minutes after bedtime end** (and for a short burst after a long RF gap / RF-fail recovery) it also densifies to **2 minutes** so a newly finalized night is picked up sooner. Stale GATT service caches that raise characteristic-not-found are cleared once and retried. Use the **Sync now** button (or `ycbt_ring.sync_now`) for a manual poll.
+The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak. For **90 minutes after bedtime end** (and for a short burst after a long RF gap / RF-fail recovery) it also densifies to **2 minutes** so a newly finalized night is picked up sooner. Stale GATT service caches that raise characteristic-not-found are cleared once and retried. Before each connect it INFO-logs ranked scanner candidates (`source:rssi`) and skips the connect when the best known RSSI is below **−90 dBm** (avoids 20s timeout storms). Each poll ends with one structured `sync_outcome` INFO line. Setup also logs effective Configure options (`options_persisted=true` once saved via the UI). Use the **Sync now** button (or `ycbt_ring.sync_now`) for a manual poll.
 
 For overnight forensics, set the integration logger to debug (INFO already logs full SLEEP hex + every decoded session):
 

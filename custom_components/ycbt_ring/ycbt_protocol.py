@@ -383,11 +383,14 @@ def self_test():
     assert completed_only["debug_sleep_extra"] == {}
     # Partial sync overlay keeps prior sleep/steps when fresh omits them.
     from .const import (
+        format_scanner_rank_log,
         in_post_wake_window,
         is_gatt_characteristic_missing,
+        is_rssi_too_weak,
         merge_sync_state,
         minutes_since_hhmm,
         next_poll_minutes_after_outcome,
+        rank_scanner_rows,
     )
 
     mins, streak = next_poll_minutes_after_outcome(
@@ -410,6 +413,15 @@ def self_test():
     assert in_post_wake_window(morning, "07:00")
     assert minutes_since_hhmm(morning, "07:00") == 30
     assert not in_post_wake_window(datetime(2026, 12, 11, 10, 0), "07:00")
+    ranked = rank_scanner_rows(
+        [("proxy-b", -88), ("proxy-a", -62), ("hci0", None)]
+    )
+    assert ranked[0] == ("proxy-a", -62)
+    assert ranked[-1][0] == "hci0"  # missing RSSI sorts weakest
+    assert format_scanner_rank_log(ranked).startswith("proxy-a:-62")
+    assert is_rssi_too_weak(-91)
+    assert not is_rssi_too_weak(-90)
+    assert not is_rssi_too_weak(None)  # unknown RSSI is not gated
 
     prior = {
         "battery": 80,

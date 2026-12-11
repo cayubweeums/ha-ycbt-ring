@@ -20,14 +20,18 @@ from .const import (
     DEFAULT_SCAN_INTERVAL_MIN,
     DOMAIN,
     LONG_RF_GAP_MINUTES,
+    MIN_CONNECT_RSSI,
     POST_WAKE_BURST_MINUTES,
     POST_WAKE_BURST_POLLS,
     RF_BACKOFF_MAX_STREAK,
     RF_BACKOFF_MINUTES,
+    format_scanner_rank_log,
     in_post_wake_window,
     is_gatt_characteristic_missing,
+    is_rssi_too_weak,
     merge_sync_state,
     next_poll_minutes_after_outcome,
+    rank_scanner_rows,
     resolve_scan_interval_minutes,
 )
 from .sync import collect_metrics
@@ -74,7 +78,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         _LOGGER.info(
             "poll schedule day=%sm night=%sm window=%s-%s initial=%sm night_active=%s "
-            "rf_backoff=%sm x%s post_wake=%sm/%sm",
+            "rf_backoff=%sm x%s post_wake=%sm/%sm min_connect_rssi=%s",
             self.day_minutes,
             self.night_minutes,
             self.bedtime_start,
@@ -85,6 +89,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             RF_BACKOFF_MAX_STREAK,
             POST_WAKE_BURST_MINUTES,
             POST_WAKE_BURST_POLLS,
+            MIN_CONNECT_RSSI,
         )
 
     def _apply_schedule(self, *, failed: bool, now: datetime | None = None) -> None:
@@ -158,7 +163,66 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         return failed
 
+    def _log_sync_outcome(
+        self,
+        *,
+        ok: bool,
+        rssi: int | None,
+        source: str | None,
+        err: str | None,
+        quick: bool,
+        attempt: Any = None,
+        success: Any = None,
+    ) -> None:
+        _LOGGER.info(
+            "sync_outcome address=%s ok=%s rssi=%s source=%s attempt=%s success=%s "
+            "err=%s quick=%s rf_streak=%s",
+            self.address,
+            ok,
+            rssi,
+            source,
+            attempt,
+            success,
+            (err or "")[:120] or None,
+            quick,
+            self._rf_fail_streak,
+        )
+
+    def _ranked_scanners(self) -> list[tuple[str, int]]:
+        """Return (source, rssi) for every scanner that recently heard the MAC."""
+        devices = bluetooth.async_scanner_devices_by_address(
+            self.hass, self.address, connectable=True
+        )
+        rows: list[tuple[str, int | None]] = []
+        for device in devices:
+            adv = getattr(device, "advertisement", None)
+            ble = getattr(device, "ble_device", None)
+            scanner = getattr(device, "scanner", None)
+            rssi = getattr(adv, "rssi", None)
+            if rssi is None:
+                rssi = getattr(ble, "rssi", None)
+            source = (
+                getattr(scanner, "source", None)
+                or getattr(ble, "source", None)
+                or "?"
+            )
+            rows.append((str(source), rssi if rssi is None else int(rssi)))
+        return rank_scanner_rows(rows)
+
     async def _connect(self):
+        ranked = self._ranked_scanners()
+        _LOGGER.info(
+            "scanner candidates address=%s ranked=%s winner_will_follow_ha",
+            self.address,
+            format_scanner_rank_log(ranked),
+        )
+        best_rssi = ranked[0][1] if ranked else None
+        if is_rssi_too_weak(best_rssi):
+            raise UpdateFailed(
+                f"Ring {self.address} best RSSI {best_rssi} dBm below gate "
+                f"{MIN_CONNECT_RSSI}; skipping connect"
+            )
+
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
@@ -167,14 +231,21 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"Ring {self.address} not seen by any Bluetooth adapter/proxy. "
                 "Walk nearer a proxy or wait for an advertisement."
             )
+        rssi = getattr(ble_device, "rssi", None)
+        source = getattr(ble_device, "source", None)
+        if is_rssi_too_weak(rssi if rssi is None else int(rssi)):
+            raise UpdateFailed(
+                f"Ring {self.address} chosen RSSI {rssi} dBm below gate "
+                f"{MIN_CONNECT_RSSI}; skipping connect"
+            )
         _LOGGER.info(
             "connect attempt address=%s name=%s rssi=%s source=%s",
             self.address,
             getattr(ble_device, "name", None),
-            getattr(ble_device, "rssi", None),
-            getattr(ble_device, "source", None),
+            rssi,
+            source,
         )
-        return await establish_connection(
+        client = await establish_connection(
             BleakClientWithServiceCache,
             ble_device,
             self.device_name or self.address,
@@ -183,6 +254,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.hass, self.address, connectable=True
             ),
         )
+        return client, rssi if rssi is None else int(rssi), str(source) if source else None
 
     async def _collect_with_gatt_retry(self, client: Any, *, quick: bool) -> dict[str, Any]:
         """collect_metrics once; on missing characteristic clear cache and retry once."""
@@ -207,32 +279,71 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await client.disconnect()
             except Exception:
                 pass
-            client = await self._connect()
+            client, _, _ = await self._connect()
             return await collect_metrics(client, quick=quick)
 
     async def _async_update_data(self) -> dict[str, Any]:
+        quick = self._quick_first
+        ble_rssi: int | None = None
+        ble_source: str | None = None
         try:
-            client = await self._connect()
+            client, ble_rssi, ble_source = await self._connect()
         except Exception as err:
             self._apply_schedule(failed=True)
-            return self._failure_snapshot(err)
+            failed = self._failure_snapshot(err)
+            self._log_sync_outcome(
+                ok=False,
+                rssi=failed.get("ble_rssi"),
+                source=failed.get("ble_source"),
+                err=str(err),
+                quick=quick,
+                attempt=failed.get("last_sync_attempt"),
+                success=failed.get("last_sync_success"),
+            )
+            return failed
 
-        quick = self._quick_first
         self._quick_first = False
         try:
             fresh = await self._collect_with_gatt_retry(client, quick=quick)
         except Exception as err:
             _LOGGER.exception("Sync failed for %s", self.address)
             self._apply_schedule(failed=True)
-            return self._failure_snapshot(err)
+            failed = self._failure_snapshot(err)
+            if ble_rssi is not None:
+                failed["ble_rssi"] = ble_rssi
+            if ble_source is not None:
+                failed["ble_source"] = ble_source
+            self._log_sync_outcome(
+                ok=False,
+                rssi=failed.get("ble_rssi"),
+                source=failed.get("ble_source"),
+                err=str(err),
+                quick=quick,
+                attempt=failed.get("last_sync_attempt"),
+                success=failed.get("last_sync_success"),
+            )
+            return failed
 
         self._apply_schedule(failed=False)
         data = merge_sync_state(self.data, fresh)
         data["debug_sync_ok"] = True
         data["debug_last_error"] = None
+        if ble_rssi is not None:
+            data["ble_rssi"] = ble_rssi
+        if ble_source is not None:
+            data["ble_source"] = ble_source
         # last_sync from collect_metrics is the success timestamp; mirror it.
         success_at = data.get("last_sync") or datetime.now(timezone.utc)
         data["last_sync"] = success_at
         data["last_sync_success"] = success_at
         data["last_sync_attempt"] = success_at
+        self._log_sync_outcome(
+            ok=True,
+            rssi=data.get("ble_rssi"),
+            source=data.get("ble_source"),
+            err=None,
+            quick=quick,
+            attempt=success_at,
+            success=success_at,
+        )
         return data
