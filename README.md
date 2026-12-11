@@ -43,7 +43,7 @@ Configure under **Settings → Devices & services → YCBT Ring → Configure**:
 | Night poll interval | 10 min | Faster sync inside the bedtime window |
 | Bedtime start / end | 22:00 / 07:00 | Local HH:MM window (may cross midnight) |
 
-The coordinator shortens the wait near a window boundary so night mode starts promptly.
+The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak.
 
 For overnight forensics, set the integration logger to debug (INFO already logs full SLEEP hex + every decoded session):
 

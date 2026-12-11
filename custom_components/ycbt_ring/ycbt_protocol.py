@@ -382,7 +382,20 @@ def self_test():
     assert completed_only["debug_sleep_start"] is None
     assert completed_only["debug_sleep_extra"] == {}
     # Partial sync overlay keeps prior sleep/steps when fresh omits them.
-    from .const import merge_sync_state
+    from .const import merge_sync_state, next_poll_minutes_after_outcome
+
+    mins, streak = next_poll_minutes_after_outcome(
+        success=False, fail_streak=0, schedule_minutes=30
+    )
+    assert mins == 2 and streak == 1
+    mins, streak = next_poll_minutes_after_outcome(
+        success=False, fail_streak=5, schedule_minutes=30
+    )
+    assert mins == 30 and streak == 6  # past max streak → resume schedule
+    mins, streak = next_poll_minutes_after_outcome(
+        success=True, fail_streak=6, schedule_minutes=10
+    )
+    assert mins == 10 and streak == 0
 
     prior = {
         "battery": 80,

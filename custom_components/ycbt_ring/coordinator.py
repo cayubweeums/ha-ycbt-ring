@@ -19,7 +19,10 @@ from .const import (
     DEFAULT_NIGHT_SCAN_INTERVAL_MIN,
     DEFAULT_SCAN_INTERVAL_MIN,
     DOMAIN,
+    RF_BACKOFF_MAX_STREAK,
+    RF_BACKOFF_MINUTES,
     merge_sync_state,
+    next_poll_minutes_after_outcome,
     resolve_scan_interval_minutes,
 )
 from .sync import collect_metrics
@@ -49,6 +52,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.bedtime_end = bedtime_end
         # First refresh stays under setup timeout: history+battery (+ history vitals); live next poll.
         self._quick_first = True
+        self._rf_fail_streak = 0
         minutes, night = resolve_scan_interval_minutes(
             dt_util.now(),
             day_minutes=self.day_minutes,
@@ -63,33 +67,50 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(minutes=minutes),
         )
         _LOGGER.info(
-            "poll schedule day=%sm night=%sm window=%s-%s initial=%sm night_active=%s",
+            "poll schedule day=%sm night=%sm window=%s-%s initial=%sm night_active=%s "
+            "rf_backoff=%sm x%s",
             self.day_minutes,
             self.night_minutes,
             self.bedtime_start,
             self.bedtime_end,
             minutes,
             night,
+            RF_BACKOFF_MINUTES,
+            RF_BACKOFF_MAX_STREAK,
         )
 
-    def _apply_schedule(self, now: datetime | None = None) -> None:
-        """Refresh update_interval from the day/night window."""
-        minutes, night = resolve_scan_interval_minutes(
+    def _apply_schedule(self, *, failed: bool, now: datetime | None = None) -> None:
+        """Set update_interval from day/night, with temporary short RF backoff on fail."""
+        schedule_minutes, night = resolve_scan_interval_minutes(
             now or dt_util.now(),
             day_minutes=self.day_minutes,
             night_minutes=self.night_minutes,
             bedtime_start=self.bedtime_start,
             bedtime_end=self.bedtime_end,
         )
+        minutes, self._rf_fail_streak = next_poll_minutes_after_outcome(
+            success=not failed,
+            fail_streak=self._rf_fail_streak,
+            schedule_minutes=schedule_minutes,
+        )
         new_interval = timedelta(minutes=minutes)
         if self.update_interval != new_interval:
-            _LOGGER.info(
-                "poll interval -> %sm (night_active=%s window=%s-%s)",
-                minutes,
-                night,
-                self.bedtime_start,
-                self.bedtime_end,
-            )
+            if failed and self._rf_fail_streak <= RF_BACKOFF_MAX_STREAK:
+                _LOGGER.info(
+                    "poll interval -> %sm (rf_backoff streak=%s/%s)",
+                    minutes,
+                    self._rf_fail_streak,
+                    RF_BACKOFF_MAX_STREAK,
+                )
+            else:
+                _LOGGER.info(
+                    "poll interval -> %sm (night_active=%s window=%s-%s rf_streak=%s)",
+                    minutes,
+                    night,
+                    self.bedtime_start,
+                    self.bedtime_end,
+                    self._rf_fail_streak,
+                )
             self.update_interval = new_interval
 
     def _failure_snapshot(self, err: BaseException) -> dict[str, Any]:
@@ -118,7 +139,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass, self.address, connectable=True
         )
         if ble_device is None:
-            self._apply_schedule()
+            self._apply_schedule(failed=True)
             err = UpdateFailed(
                 f"Ring {self.address} not seen by any Bluetooth adapter/proxy. "
                 "Walk nearer a proxy or wait for an advertisement."
@@ -143,7 +164,7 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
             )
         except Exception as err:
-            self._apply_schedule()
+            self._apply_schedule(failed=True)
             return self._failure_snapshot(err)
 
         quick = self._quick_first
@@ -152,10 +173,10 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             fresh = await collect_metrics(client, quick=quick)
         except Exception as err:
             _LOGGER.exception("Sync failed for %s", self.address)
-            self._apply_schedule()
+            self._apply_schedule(failed=True)
             return self._failure_snapshot(err)
 
-        self._apply_schedule()
+        self._apply_schedule(failed=False)
         data = merge_sync_state(self.data, fresh)
         data["debug_sync_ok"] = True
         data["debug_last_error"] = None
