@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
@@ -11,8 +11,16 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import (
+    DEFAULT_BEDTIME_END,
+    DEFAULT_BEDTIME_START,
+    DEFAULT_NIGHT_SCAN_INTERVAL_MIN,
+    DEFAULT_SCAN_INTERVAL_MIN,
+    DOMAIN,
+    resolve_scan_interval_minutes,
+)
 from .sync import collect_metrics
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,24 +35,68 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         address: str,
         name: str,
-        update_interval: timedelta,
+        day_minutes: int = DEFAULT_SCAN_INTERVAL_MIN,
+        night_minutes: int = DEFAULT_NIGHT_SCAN_INTERVAL_MIN,
+        bedtime_start: str = DEFAULT_BEDTIME_START,
+        bedtime_end: str = DEFAULT_BEDTIME_END,
     ) -> None:
+        self.address = address.upper()
+        self.device_name = name
+        self.day_minutes = int(day_minutes)
+        self.night_minutes = int(night_minutes)
+        self.bedtime_start = bedtime_start
+        self.bedtime_end = bedtime_end
+        # First refresh stays under setup timeout: history+battery (+ history vitals); live next poll.
+        self._quick_first = True
+        minutes, night = resolve_scan_interval_minutes(
+            dt_util.now(),
+            day_minutes=self.day_minutes,
+            night_minutes=self.night_minutes,
+            bedtime_start=self.bedtime_start,
+            bedtime_end=self.bedtime_end,
+        )
         super().__init__(
             hass,
             _LOGGER,
             name=f"{DOMAIN}_{address}",
-            update_interval=update_interval,
+            update_interval=timedelta(minutes=minutes),
         )
-        self.address = address.upper()
-        self.device_name = name
-        # First refresh stays under setup timeout: history+battery (+ history vitals); live next poll.
-        self._quick_first = True
+        _LOGGER.info(
+            "poll schedule day=%sm night=%sm window=%s-%s initial=%sm night_active=%s",
+            self.day_minutes,
+            self.night_minutes,
+            self.bedtime_start,
+            self.bedtime_end,
+            minutes,
+            night,
+        )
+
+    def _apply_schedule(self, now: datetime | None = None) -> None:
+        """Refresh update_interval from the day/night window."""
+        minutes, night = resolve_scan_interval_minutes(
+            now or dt_util.now(),
+            day_minutes=self.day_minutes,
+            night_minutes=self.night_minutes,
+            bedtime_start=self.bedtime_start,
+            bedtime_end=self.bedtime_end,
+        )
+        new_interval = timedelta(minutes=minutes)
+        if self.update_interval != new_interval:
+            _LOGGER.info(
+                "poll interval -> %sm (night_active=%s window=%s-%s)",
+                minutes,
+                night,
+                self.bedtime_start,
+                self.bedtime_end,
+            )
+            self.update_interval = new_interval
 
     async def _async_update_data(self) -> dict[str, Any]:
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
         if ble_device is None:
+            self._apply_schedule()
             raise UpdateFailed(
                 f"Ring {self.address} not seen by any Bluetooth adapter/proxy. "
                 "Walk nearer a proxy or wait for an advertisement."
@@ -68,12 +120,17 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
             )
         except Exception as err:
+            self._apply_schedule()
             raise UpdateFailed(f"Connect failed: {err}") from err
 
         quick = self._quick_first
         self._quick_first = False
         try:
-            return await collect_metrics(client, quick=quick)
+            data = await collect_metrics(client, quick=quick)
         except Exception as err:
             _LOGGER.exception("Sync failed for %s", self.address)
+            self._apply_schedule()
             raise UpdateFailed(f"Sync failed: {err}") from err
+
+        self._apply_schedule()
+        return data

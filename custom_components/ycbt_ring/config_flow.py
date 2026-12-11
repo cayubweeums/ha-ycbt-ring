@@ -14,12 +14,21 @@ from homeassistant.helpers.device_registry import format_mac
 
 from .const import (
     CONF_ADDRESS,
+    CONF_BEDTIME_END,
+    CONF_BEDTIME_START,
+    CONF_NIGHT_SCAN_INTERVAL,
     CONF_SCAN_INTERVAL,
+    DEFAULT_BEDTIME_END,
+    DEFAULT_BEDTIME_START,
     DEFAULT_NAME,
+    DEFAULT_NIGHT_SCAN_INTERVAL_MIN,
     DEFAULT_SCAN_INTERVAL_MIN,
     DOMAIN,
+    parse_hhmm,
 )
 from .ycbt_protocol import NAME_PREFIX, SERVICE
+
+_HHMM = vol.All(str, vol.Match(r"^([01]?\d|2[0-3]):[0-5]\d$"))
 
 
 def _is_ycbt_advertisement(discovery_info: bluetooth.BluetoothServiceInfoBleak) -> bool:
@@ -110,24 +119,40 @@ class YcbtRingConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class YcbtRingOptionsFlow(OptionsFlow):
-    """Options: poll interval."""
+    """Options: day/night poll intervals and bedtime window."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-        current = self.config_entry.options.get(
-            CONF_SCAN_INTERVAL,
-            self.config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_MIN),
-        )
+            try:
+                parse_hhmm(user_input[CONF_BEDTIME_START])
+                parse_hhmm(user_input[CONF_BEDTIME_END])
+            except ValueError:
+                errors["base"] = "invalid_time"
+            else:
+                return self.async_create_entry(title="", data=user_input)
+
+        opts = self.config_entry.options
+        data = self.config_entry.data
+        day = opts.get(CONF_SCAN_INTERVAL, data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_MIN))
+        night = opts.get(CONF_NIGHT_SCAN_INTERVAL, DEFAULT_NIGHT_SCAN_INTERVAL_MIN)
+        start = opts.get(CONF_BEDTIME_START, DEFAULT_BEDTIME_START)
+        end = opts.get(CONF_BEDTIME_END, DEFAULT_BEDTIME_END)
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_SCAN_INTERVAL, default=int(current)): vol.All(
+                    vol.Required(CONF_SCAN_INTERVAL, default=int(day)): vol.All(
                         vol.Coerce(int), vol.Range(min=5, max=180)
                     ),
+                    vol.Required(CONF_NIGHT_SCAN_INTERVAL, default=int(night)): vol.All(
+                        vol.Coerce(int), vol.Range(min=5, max=180)
+                    ),
+                    vol.Required(CONF_BEDTIME_START, default=str(start)): _HHMM,
+                    vol.Required(CONF_BEDTIME_END, default=str(end)): _HHMM,
                 }
             ),
+            errors=errors,
         )

@@ -27,10 +27,17 @@
     "step": {
       "init": {
         "title": "YCBT Ring options",
+        "description": "Day poll saves battery; night poll is faster inside the bedtime window (HH:MM, local time, may cross midnight).",
         "data": {
-          "scan_interval": "Poll interval (minutes)"
+          "scan_interval": "Day poll interval (minutes)",
+          "night_scan_interval": "Night poll interval (minutes)",
+          "bedtime_start": "Bedtime start (HH:MM)",
+          "bedtime_end": "Bedtime end (HH:MM)"
         }
       }
+    },
+    "error": {
+      "invalid_time": "Bedtime times must be HH:MM (24-hour)"
     }
   },
   "entity": {
