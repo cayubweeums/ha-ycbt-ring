@@ -1,0 +1,181 @@
+"""TK5/YCBT ring protocol — pure functions, no BLE dependency.
+
+Ported 1:1 from orbit-health (Apache-2.0): CRC + frame encoding from
+ring-ycbt/Crc16.kt and Frame.kt, record layouts from HistoryDecoders.kt /
+Decoders.kt, RingTime.kt. probe.py and the HA tk5_dump custom component both
+import from here — do not duplicate this logic elsewhere.
+
+Safety rules (inherited, never relaxed):
+- frame() refuses 0x054x history-delete frames. Read-only sync only.
+- setUserInfo is NOT sent (profile stays as-is on the ring).
+"""
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+SERVICE = "be940000-7333-be46-b7ae-689e71722bd5"
+CMD_CHAR = "be940001-7333-be46-b7ae-689e71722bd5"   # write; replies also indicate here
+DATA_CHAR = "be940003-7333-be46-b7ae-689e71722bd5"  # indications (live values, history blocks)
+NAME_PREFIX = "TK5"
+FEE7 = "0000fee7-0000-1000-8000-00805f9b34fb"
+ZONE = ZoneInfo("America/Chicago")
+EPOCH_2000 = 946684800  # RingTime.kt: ring timestamps are seconds since 2000-01-01, local wall clock
+
+# HistoryType from Commands.kt: requestSub only (deleteSub unused — read-only).
+HISTORY_TYPES = {
+    "SPORT": 0x02, "SLEEP": 0x04, "HEART": 0x06, "BLOOD": 0x08,
+    "ALL": 0x09, "SPO2": 0x1A, "BODY": 0x33,
+}
+HISTORY_GROUP = 0x05
+END_SUB = 0x80          # HistoryAssembler.kt
+NO_DATA_MAX_PAYLOAD = 9  # HistoryAssembler.kt
+COMMAND_TIMEOUT = 5.0    # YcbtDriver.kt commandTimeout
+ATTEMPTS = 2             # YcbtDriver.kt repeat block
+MEASURE_TYPES = {"HEART_RATE": 0, "BLOOD_PRESSURE": 1, "SPO2": 2, "HRV": 10, "STRESS": 12}
+LIVE_FRAMES = {"HEART_RATE": 0x0601, "SPO2": 0x0602, "BLOOD_PRESSURE": 0x0603, "HRV": 0x0603, "STRESS": 0x0610}
+MEASURE_TYPICAL_S = {"HEART_RATE": 30, "SPO2": 45, "HRV": 75, "STRESS": 60, "BLOOD_PRESSURE": 50}
+MEASURE_GRACE_S = 30  # YcbtDriver.kt measureGrace
+
+
+def crc16(data: bytes, seed: int = 0xFFFF) -> int:
+    """Verbatim port of Crc16.kt."""
+    s = seed
+    for b in data:
+        s = ((s << 8) & 0xFF00) | ((s >> 8) & 0xFF)
+        s ^= b
+        s ^= (s & 0xFF) >> 4
+        s ^= (s << 12) & 0xFFFF
+        s ^= ((s & 0xFF) << 5) & 0xFFFF
+    return s & 0xFFFF
+
+
+def frame(ftype: int, payload: bytes = b"") -> bytes:
+    """Verbatim Frame.encode(): [type>>8, type&0xFF, len&0xFF, len>>8, payload..., crc&0xFF, crc>>8]."""
+    assert not (0x40 <= (ftype & 0xFF) <= 0x4F and (ftype >> 8) == 0x05), "refusing: 0x054x frames delete ring history"
+    n = len(payload) + 6
+    head = bytes([ftype >> 8, ftype & 0xFF, n & 0xFF, n >> 8]) + payload
+    c = crc16(head)
+    return head + bytes([c & 0xFF, c >> 8])
+
+
+def decode_frame(b: bytes):
+    """Verbatim FrameDecoder.decode(): returns (type, payload) or None."""
+    if len(b) < 6:
+        return None
+    declared = b[2] | (b[3] << 8)
+    if declared != len(b):
+        return None
+    crc = b[-2] | (b[-1] << 8)
+    if crc16(b[:-2]) != crc:
+        return None
+    ftype = (b[0] << 8) | b[1]
+    return ftype, b[4:-2]
+
+
+def ring_time(raw: int) -> str:
+    """RingTime.kt: seconds since 2000-01-01 local wall clock -> ISO string."""
+    if raw == 0:
+        return "0 (unset/placeholder)"
+    dt = datetime.fromtimestamp(EPOCH_2000 + raw, tz=timezone.utc).replace(tzinfo=None)
+    return dt.replace(tzinfo=ZONE).isoformat()
+
+
+def valid_hr(v): return 30 <= v <= 220          # Decoders.kt Validity
+def valid_spo2(v): return 70 <= v <= 100
+def valid_bp(s, d): return 70 <= s <= 230 and 40 <= d <= 150 and s > d
+def valid_hrv(v): return 1 <= v <= 250
+
+
+def decode_history(name: str, data: bytes):
+    """Best-effort record decode (HistoryDecoders.kt). Raw hex is always logged regardless; this adds meaning."""
+    out = {}
+    try:
+        if name == "SLEEP":
+            # 20-byte header (len u16@2, start u32@4, end u32@8) + 8-byte segments (stage@0, ts u32@1, dur u24@5)
+            sessions = []
+            o = 0
+            while o < len(data):
+                if o + 20 > len(data):
+                    out["trailing_bytes"] = len(data) - o
+                    break
+                ln = data[o + 2] | (data[o + 3] << 8)
+                if ln < 20 or o + ln > len(data):
+                    out["malformed_at"] = o
+                    break
+                start_raw = int.from_bytes(data[o + 4:o + 8], "little")
+                end_raw = int.from_bytes(data[o + 8:o + 12], "little")
+                segs = []
+                for i in range((ln - 20) // 8):
+                    s = o + 20 + i * 8
+                    stage = {241: "DEEP", 242: "LIGHT", 243: "REM", 244: "AWAKE"}.get(data[s])
+                    if stage is None:
+                        continue
+                    ts = int.from_bytes(data[s + 1:s + 5], "little")
+                    dur = data[s + 5] | (data[s + 6] << 8) | (data[s + 7] << 16)
+                    segs.append({"stage": stage, "start": ring_time(ts), "duration_sec": dur})
+                # KEY EXPERIMENT FIELD: end_raw==0 or end<=start would mean an in-progress record exists on-ring
+                sessions.append({"start": ring_time(start_raw), "end": ring_time(end_raw),
+                                 "end_raw": end_raw, "in_progress_flag": (end_raw <= start_raw),
+                                 "segment_count": len(segs), "segments": segs[:30]})
+                o += ln
+            out["sleep_sessions"] = sessions
+        elif name in ("HEART", "SPO2"):
+            # 6-byte records: ts u32@0, value u8@5
+            recs = []
+            for o in range(0, len(data) - 5, 6):
+                ts = int.from_bytes(data[o:o + 4], "little")
+                v = data[o + 5]
+                ok = valid_hr(v) if name == "HEART" else valid_spo2(v)
+                recs.append({"t": ring_time(ts), "value": v, "valid": ok})
+            out["records"] = len(recs)
+            out["first"] = recs[0] if recs else None
+            out["last"] = recs[-1] if recs else None
+            out["all_valid"] = all(r["valid"] for r in recs) if recs else None
+        elif name == "ALL":
+            # 20-byte records: ts@0, steps_day_total u16@4, hr@6, sys@7, dia@8, spo2@9, resp@10, hrv@11
+            recs = []
+            for o in range(0, len(data), 20):
+                if o + 20 > len(data):
+                    break
+                ts = int.from_bytes(data[o:o + 4], "little")
+                recs.append({"t": ring_time(ts), "steps_day_total": data[o + 4] | (data[o + 5] << 8),
+                             "hr": data[o + 6], "spo2": data[o + 9], "resp": data[o + 10], "hrv": data[o + 11]})
+            out["records"] = len(recs)
+            out["sample_first_last"] = [recs[0], recs[-1]] if recs else None
+        elif name == "BODY":
+            # 28-byte records: ts@0, hrv u8@6, stress u8@8
+            n = len(data) // 28
+            out["records"] = n
+            out["note"] = "hrv/stress bytes present per Decoders.kt BODY layout" if n else None
+        elif name == "SPORT":
+            # 14-byte activity buckets (start, end, steps u16@8, dist u16@10, kcal u16@12)
+            out["records"] = len(data) // 14
+        elif name == "BLOOD":
+            # 8-byte records: ts@0, sys@5, dia@6, hr@7
+            recs = []
+            for o in range(0, len(data) - 7, 8):
+                ts = int.from_bytes(data[o:o + 4], "little")
+                s, d, h = data[o + 5], data[o + 6], data[o + 7]
+                recs.append({"t": ring_time(ts), "sys": s, "dia": d, "hr": h, "valid": valid_bp(s, d)})
+            out["records"] = len(recs)
+            out["first_last"] = [recs[0], recs[-1]] if recs else None
+    except Exception as e:  # decode is best-effort; raw hex already logged
+        out["decode_error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def self_test():
+    """Assert-based check against FrameTest.kt vectors."""
+    assert frame(0x0200, bytes.fromhex("4743")).hex() == "0200080047436fec", "CRC vector 1 failed"
+    assert frame(0x0220).hex() == "02200600c845", "CRC vector 2 failed"
+    assert decode_frame(bytes.fromhex("0200080047436fec")) == (0x0200, bytes.fromhex("4743")), "decode failed"
+    b = bytearray(frame(0x0200, bytes.fromhex("4743"))); b[-1] = 0
+    assert decode_frame(bytes(b)) is None, "corrupt CRC accepted"
+    # read-only guarantee: delete frames must be refused; end/ack 0x0580 must pass
+    for bad in (0x0540, 0x0542, 0x054F):
+        try:
+            frame(bad)
+            raise AssertionError(f"delete frame {bad:#06x} was not refused")
+        except AssertionError as e:
+            if "delete frame" in str(e):
+                raise
+    frame(0x0580, bytes([0]))  # history end/ack must NOT be blocked by the assert

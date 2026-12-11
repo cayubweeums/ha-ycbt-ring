@@ -1,0 +1,18 @@
+{
+  "domain": "ycbt_ring",
+  "name": "YCBT Ring",
+  "bluetooth": [
+    { "local_name": "TK5*" },
+    { "service_uuid": "be940000-7333-be46-b7ae-689e71722bd5" }
+  ],
+  "codeowners": ["@cayubweeums"],
+  "config_flow": true,
+  "connectivity": ["bluetooth"],
+  "dependencies": ["bluetooth", "bluetooth_adapters"],
+  "documentation": "https://github.com/cayubweeums/ha-ycbt-ring",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/cayubweeums/ha-ycbt-ring/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

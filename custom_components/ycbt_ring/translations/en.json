@@ -1,0 +1,48 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "YCBT Ring",
+        "description": "Enter the ring Bluetooth MAC. Home Assistant will connect through whichever adapter or Bluetooth Proxy currently hears it best.",
+        "data": {
+          "address": "MAC address",
+          "name": "Name",
+          "scan_interval": "Poll interval (minutes)"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "YCBT Ring",
+        "description": "Do you want to set up {name}?"
+      }
+    },
+    "abort": {
+      "already_configured": "This ring is already configured",
+      "not_supported": "Not a supported YCBT ring"
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the ring"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "YCBT Ring options",
+        "data": {
+          "scan_interval": "Poll interval (minutes)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery": { "name": "Battery" },
+      "steps": { "name": "Steps" },
+      "heart_rate": { "name": "Heart rate" },
+      "spo2": { "name": "SpO₂" },
+      "blood_pressure_systolic": { "name": "Blood pressure systolic" },
+      "blood_pressure_diastolic": { "name": "Blood pressure diastolic" },
+      "hrv": { "name": "HRV" },
+      "last_sync": { "name": "Last sync" }
+    }
+  }
+}

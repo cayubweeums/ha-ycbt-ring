@@ -1,0 +1,67 @@
+"""DataUpdateCoordinator — connect via HA Bluetooth (any adapter/proxy)."""
+
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+from typing import Any
+
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from homeassistant.components import bluetooth
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .const import DOMAIN
+from .sync import collect_metrics
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Poll the ring through whichever HA Bluetooth scanner hears it best."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        *,
+        address: str,
+        name: str,
+        update_interval: timedelta,
+    ) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_{address}",
+            update_interval=update_interval,
+        )
+        self.address = address.upper()
+        self.device_name = name
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        ble_device = bluetooth.async_ble_device_from_address(
+            self.hass, self.address, connectable=True
+        )
+        if ble_device is None:
+            raise UpdateFailed(
+                f"Ring {self.address} not seen by any Bluetooth adapter/proxy. "
+                "Walk nearer a proxy or wait for an advertisement."
+            )
+
+        try:
+            client = await establish_connection(
+                BleakClientWithServiceCache,
+                ble_device,
+                self.device_name or self.address,
+                max_attempts=4,
+                ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
+                    self.hass, self.address, connectable=True
+                ),
+            )
+        except Exception as err:
+            raise UpdateFailed(f"Connect failed: {err}") from err
+
+        try:
+            return await collect_metrics(client, quick=False)
+        except Exception as err:
+            raise UpdateFailed(f"Sync failed: {err}") from err
