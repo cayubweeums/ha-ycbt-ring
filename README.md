@@ -31,6 +31,18 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 
 Completed sleep never writes into manual Health `sensor.sleep_duration_hours`. Debug sleep entities stay diagnostic so an overnight sync can capture a partial session if the ring exposes one.
 
+### Poll interval (day / night)
+
+Configure under **Settings → Devices & services → YCBT Ring → Configure**:
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| Day poll interval | 30 min | Battery-friendly daytime sync |
+| Night poll interval | 10 min | Faster sync inside the bedtime window |
+| Bedtime start / end | 22:00 / 07:00 | Local HH:MM window (may cross midnight) |
+
+The coordinator shortens the wait near a window boundary so night mode starts promptly.
+
 For overnight forensics, set the integration logger to debug (INFO already logs full SLEEP hex + every decoded session):
 
 ```yaml
