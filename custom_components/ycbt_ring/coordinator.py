@@ -37,6 +37,8 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.address = address.upper()
         self.device_name = name
+        # First refresh stays under setup timeout: history+battery only; live vitals next poll.
+        self._quick_first = True
 
     async def _async_update_data(self) -> dict[str, Any]:
         ble_device = bluetooth.async_ble_device_from_address(
@@ -61,7 +63,9 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             raise UpdateFailed(f"Connect failed: {err}") from err
 
+        quick = self._quick_first
+        self._quick_first = False
         try:
-            return await collect_metrics(client, quick=False)
+            return await collect_metrics(client, quick=quick)
         except Exception as err:
             raise UpdateFailed(f"Sync failed: {err}") from err
