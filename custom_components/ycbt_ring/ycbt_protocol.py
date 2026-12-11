@@ -298,6 +298,12 @@ def sleep_state_from_sessions(sessions: list) -> dict:
             "stage_minutes": _stage_minutes(segs),
             "segments": segs[:80],
         }
+    else:
+        # Explicit clears so merge_sync_state does not keep a stale open session.
+        out["debug_sleep_start"] = None
+        out["debug_sleep_duration_hours"] = None
+        out["debug_sleep_segment_count"] = None
+        out["debug_sleep_extra"] = {}
     return out
 
 
@@ -370,3 +376,23 @@ def self_test():
     assert st["debug_sleep_in_progress"] is True
     assert st["debug_sleep_in_progress_count"] == 1
     assert st["debug_sleep_completed_count"] == 1
+    # Completed-only SLEEP must explicitly clear in-progress debug fields for merge.
+    completed_only = sleep_state_from_sessions([decoded_sleep["sleep_sessions"][0]])
+    assert completed_only["debug_sleep_in_progress"] is False
+    assert completed_only["debug_sleep_start"] is None
+    assert completed_only["debug_sleep_extra"] == {}
+    # Partial sync overlay keeps prior sleep/steps when fresh omits them.
+    from .const import merge_sync_state
+
+    prior = {
+        "battery": 80,
+        "steps": 5000,
+        "sleep_duration_hours": 4.1,
+        "debug_last_error": "old",
+    }
+    partial = {"battery": 100, "last_sync": "now", "debug_last_error": None}
+    merged = merge_sync_state(prior, partial)
+    assert merged["battery"] == 100
+    assert merged["steps"] == 5000
+    assert merged["sleep_duration_hours"] == 4.1
+    assert merged["debug_last_error"] is None

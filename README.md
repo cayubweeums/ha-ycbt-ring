@@ -27,9 +27,10 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
 | Debug sleep * | in-progress / experimental SLEEP fields (`end <= start`) + history byte counts |
-| Last sync | coordinator |
+| Debug sync ok / last error | last poll outcome; metrics keep last-good values when a connect/sync fails |
+| Last sync | coordinator (advances on a completed poll, including partial history) |
 
-Completed sleep never writes into manual Health `sensor.sleep_duration_hours`. Debug sleep entities stay diagnostic so an overnight sync can capture a partial session if the ring exposes one.
+Completed sleep never writes into manual Health `sensor.sleep_duration_hours`. Debug sleep entities stay diagnostic so an overnight sync can capture a partial session if the ring exposes one. On BLE miss/connect failure the coordinator keeps the previous snapshot (sensors stay available) and sets `debug_sync_ok=false` + `debug_last_error`. Partial/quick polls merge onto that snapshot so missing SLEEP/steps do not blank earlier values.
 
 ### Poll interval (day / night)
 

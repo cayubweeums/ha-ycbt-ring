@@ -214,8 +214,9 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                     buf.extend(body)
                     _LOGGER.debug("history %s block sub=0x%02x +%s total=%s", name, s, len(body), len(buf))
             if not header_seen or end is None:
+                # Per-type isolation: skip this family; other history/battery still publish.
                 _LOGGER.info(
-                    "history %s incomplete header_seen=%s end=%s buf=%s",
+                    "history %s incomplete header_seen=%s end=%s buf=%s (keeping prior if any)",
                     name,
                     header_seen,
                     None if end is None else end.hex(),

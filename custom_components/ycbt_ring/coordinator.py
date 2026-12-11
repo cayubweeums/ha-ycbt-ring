@@ -19,6 +19,7 @@ from .const import (
     DEFAULT_NIGHT_SCAN_INTERVAL_MIN,
     DEFAULT_SCAN_INTERVAL_MIN,
     DOMAIN,
+    merge_sync_state,
     resolve_scan_interval_minutes,
 )
 from .sync import collect_metrics
@@ -91,16 +92,34 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self.update_interval = new_interval
 
+    def _last_good_failure(self, err: BaseException) -> dict[str, Any] | None:
+        """Return prior data marked failed, or None when there is nothing to keep."""
+        if not self.data:
+            return None
+        failed = dict(self.data)
+        failed["debug_sync_ok"] = False
+        failed["debug_last_error"] = str(err)[:240]
+        _LOGGER.warning(
+            "keeping last-good for %s after fail: %s",
+            self.address,
+            failed["debug_last_error"],
+        )
+        return failed
+
     async def _async_update_data(self) -> dict[str, Any]:
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
         if ble_device is None:
             self._apply_schedule()
-            raise UpdateFailed(
+            err = UpdateFailed(
                 f"Ring {self.address} not seen by any Bluetooth adapter/proxy. "
                 "Walk nearer a proxy or wait for an advertisement."
             )
+            kept = self._last_good_failure(err)
+            if kept is not None:
+                return kept
+            raise err
 
         _LOGGER.info(
             "connect attempt address=%s name=%s rssi=%s source=%s",
@@ -121,16 +140,25 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except Exception as err:
             self._apply_schedule()
+            kept = self._last_good_failure(err)
+            if kept is not None:
+                return kept
             raise UpdateFailed(f"Connect failed: {err}") from err
 
         quick = self._quick_first
         self._quick_first = False
         try:
-            data = await collect_metrics(client, quick=quick)
+            fresh = await collect_metrics(client, quick=quick)
         except Exception as err:
             _LOGGER.exception("Sync failed for %s", self.address)
             self._apply_schedule()
+            kept = self._last_good_failure(err)
+            if kept is not None:
+                return kept
             raise UpdateFailed(f"Sync failed: {err}") from err
 
         self._apply_schedule()
+        data = merge_sync_state(self.data, fresh)
+        data["debug_sync_ok"] = True
+        data["debug_last_error"] = None
         return data
