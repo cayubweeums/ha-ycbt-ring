@@ -382,17 +382,50 @@ def self_test():
     assert completed_only["debug_sleep_start"] is None
     assert completed_only["debug_sleep_extra"] == {}
     # Partial sync overlay keeps prior sleep/steps when fresh omits them.
-    from .const import merge_sync_state
+    from .const import merge_sync_state, next_poll_minutes_after_outcome
+
+    mins, streak = next_poll_minutes_after_outcome(
+        success=False, fail_streak=0, schedule_minutes=30
+    )
+    assert mins == 2 and streak == 1
+    mins, streak = next_poll_minutes_after_outcome(
+        success=False, fail_streak=5, schedule_minutes=30
+    )
+    assert mins == 30 and streak == 6  # past max streak → resume schedule
+    mins, streak = next_poll_minutes_after_outcome(
+        success=True, fail_streak=6, schedule_minutes=10
+    )
+    assert mins == 10 and streak == 0
 
     prior = {
         "battery": 80,
         "steps": 5000,
         "sleep_duration_hours": 4.1,
         "debug_last_error": "old",
+        "last_sync_success": "earlier",
+        "last_sync": "earlier",
     }
-    partial = {"battery": 100, "last_sync": "now", "debug_last_error": None}
+    partial = {
+        "battery": 100,
+        "last_sync": "now",
+        "last_sync_success": "now",
+        "last_sync_attempt": "now",
+        "debug_last_error": None,
+    }
     merged = merge_sync_state(prior, partial)
     assert merged["battery"] == 100
     assert merged["steps"] == 5000
     assert merged["sleep_duration_hours"] == 4.1
     assert merged["debug_last_error"] is None
+    assert merged["last_sync_success"] == "now"
+    # Failure overlay advances attempt only — success timestamps stay from prior.
+    fail_overlay = {
+        "debug_sync_ok": False,
+        "debug_last_error": "timeout",
+        "last_sync_attempt": "later",
+    }
+    kept = merge_sync_state(merged, fail_overlay)
+    assert kept["last_sync_success"] == "now"
+    assert kept["last_sync"] == "now"
+    assert kept["last_sync_attempt"] == "later"
+    assert kept["steps"] == 5000

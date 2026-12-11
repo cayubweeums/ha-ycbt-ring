@@ -11,6 +11,9 @@ DEFAULT_SCAN_INTERVAL_MIN = 30
 DEFAULT_NIGHT_SCAN_INTERVAL_MIN = 10
 DEFAULT_BEDTIME_START = "22:00"
 DEFAULT_BEDTIME_END = "07:00"
+# After RF miss/connect/sync fail: retry sooner for a few polls, then resume day/night.
+RF_BACKOFF_MINUTES = 2
+RF_BACKOFF_MAX_STREAK = 5
 
 CONF_ADDRESS = "address"
 CONF_SCAN_INTERVAL = "scan_interval"
@@ -40,6 +43,8 @@ SENSOR_KEYS = (
     "debug_sync_ok",
     "debug_last_error",
     "last_sync",
+    "last_sync_attempt",
+    "last_sync_success",
 )
 
 
@@ -103,3 +108,24 @@ def resolve_scan_interval_minutes(
     boundary = end if night else start
     wait = min(base, _minutes_until(now, boundary))
     return max(1, wait), night
+
+
+def next_poll_minutes_after_outcome(
+    *,
+    success: bool,
+    fail_streak: int,
+    schedule_minutes: int,
+    backoff_minutes: int = RF_BACKOFF_MINUTES,
+    max_streak: int = RF_BACKOFF_MAX_STREAK,
+) -> tuple[int, int]:
+    """Return (poll_minutes, new_fail_streak) after a sync outcome.
+
+    Failures use a short backoff for up to max_streak polls, then resume the
+    day/night schedule until a success clears the streak.
+    """
+    if success:
+        return max(1, int(schedule_minutes)), 0
+    streak = int(fail_streak) + 1
+    if streak <= max_streak:
+        return max(1, int(backoff_minutes)), streak
+    return max(1, int(schedule_minutes)), streak

@@ -28,9 +28,10 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
 | Debug sleep * | in-progress / experimental SLEEP fields (`end <= start`) + history byte counts |
 | Debug sync ok / last error | last poll outcome; metrics keep last-good values when a connect/sync fails |
-| Last sync | coordinator (advances on a completed poll, including partial history) |
+| Last sync / last sync success | last **successful** poll (partial history still counts as success) |
+| Last sync attempt | every poll try, including BLE miss/connect fail |
 
-Completed sleep never writes into manual Health `sensor.sleep_duration_hours`. Debug sleep entities stay diagnostic so an overnight sync can capture a partial session if the ring exposes one. On BLE miss/connect failure the coordinator keeps the previous snapshot (sensors stay available) and sets `debug_sync_ok=false` + `debug_last_error`. Partial/quick polls merge onto that snapshot so missing SLEEP/steps do not blank earlier values.
+Completed sleep never writes into manual Health `sensor.sleep_duration_hours`. Debug sleep entities stay diagnostic so an overnight sync can capture a partial session if the ring exposes one. On BLE miss/connect failure the coordinator keeps the previous snapshot (sensors stay available) and sets `debug_sync_ok=false` + `debug_last_error` + advances `last_sync_attempt` only. A cold first poll with no prior data soft-fails the same way so setup can load instead of looping `setup_retry`. Partial/quick polls merge onto that snapshot so missing SLEEP/steps do not blank earlier values.
 
 ### Poll interval (day / night)
 
@@ -42,7 +43,7 @@ Configure under **Settings → Devices & services → YCBT Ring → Configure**:
 | Night poll interval | 10 min | Faster sync inside the bedtime window |
 | Bedtime start / end | 22:00 / 07:00 | Local HH:MM window (may cross midnight) |
 
-The coordinator shortens the wait near a window boundary so night mode starts promptly.
+The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak.
 
 For overnight forensics, set the integration logger to debug (INFO already logs full SLEEP hex + every decoded session):
 
