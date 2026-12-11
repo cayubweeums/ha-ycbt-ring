@@ -50,6 +50,13 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Walk nearer a proxy or wait for an advertisement."
             )
 
+        _LOGGER.info(
+            "connect attempt address=%s name=%s rssi=%s source=%s",
+            self.address,
+            getattr(ble_device, "name", None),
+            getattr(ble_device, "rssi", None),
+            getattr(ble_device, "source", None),
+        )
         try:
             client = await establish_connection(
                 BleakClientWithServiceCache,
@@ -68,4 +75,5 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             return await collect_metrics(client, quick=quick)
         except Exception as err:
+            _LOGGER.exception("Sync failed for %s", self.address)
             raise UpdateFailed(f"Sync failed: {err}") from err

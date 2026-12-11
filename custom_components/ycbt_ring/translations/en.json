@@ -42,6 +42,16 @@
       "blood_pressure_systolic": { "name": "Blood pressure systolic" },
       "blood_pressure_diastolic": { "name": "Blood pressure diastolic" },
       "hrv": { "name": "HRV" },
+      "sleep_duration_hours": { "name": "Sleep duration" },
+      "sleep_start": { "name": "Sleep start" },
+      "sleep_end": { "name": "Sleep end" },
+      "debug_sleep_in_progress": { "name": "Debug sleep in progress" },
+      "debug_sleep_start": { "name": "Debug sleep start" },
+      "debug_sleep_duration_hours": { "name": "Debug sleep duration so far" },
+      "debug_sleep_segment_count": { "name": "Debug sleep segment count" },
+      "debug_sleep_in_progress_count": { "name": "Debug sleep in-progress count" },
+      "debug_sleep_session_total": { "name": "Debug sleep session total" },
+      "debug_sleep_history_bytes": { "name": "Debug sleep history bytes" },
       "last_sync": { "name": "Last sync" }
     }
   }
