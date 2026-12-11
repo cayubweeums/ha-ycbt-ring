@@ -22,6 +22,7 @@ from .ycbt_protocol import (
     NO_DATA_MAX_PAYLOAD,
     ZONE,
     crc16,
+    daily_steps,
     decode_frame,
     decode_history,
     frame,
@@ -124,6 +125,9 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
             state["battery"] = info[5]
             state["firmware"] = f"{info[3]}.{info[2]}"
 
+        # Orbit DailySteps: max(SPORT bucket sum, max ALL STEPS_DAY_TOTAL) for local day.
+        all_totals: list[tuple[datetime, int]] = []
+        sport_buckets: list[tuple[datetime, int]] = []
         for name in HISTORY_FOR_SENSORS:
             from .ycbt_protocol import HISTORY_TYPES
 
@@ -172,9 +176,14 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                 continue
             decoded_hist = decode_history(name, bytes(buf))
             if name == "ALL":
-                sample = decoded_hist.get("sample_first_last")
-                if sample and sample[-1] and sample[-1].get("steps_day_total") is not None:
-                    state["steps"] = int(sample[-1]["steps_day_total"])
+                all_totals.extend(decoded_hist.get("steps_day_totals") or [])
+            elif name == "SPORT":
+                sport_buckets.extend(decoded_hist.get("sport_buckets") or [])
+
+        if all_totals or sport_buckets:
+            state["steps"] = daily_steps(
+                all_totals=all_totals, sport_buckets=sport_buckets, now=datetime.now(ZONE)
+            )
 
         if not quick:
             for kind in LIVE_FOR_SENSORS:

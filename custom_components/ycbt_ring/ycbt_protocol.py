@@ -9,7 +9,7 @@ Safety rules (inherited, never relaxed):
 - frame() refuses 0x054x history-delete frames. Read-only sync only.
 - setUserInfo is NOT sent (profile stays as-is on the ring).
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 SERVICE = "be940000-7333-be46-b7ae-689e71722bd5"
@@ -19,6 +19,8 @@ NAME_PREFIX = "TK5"
 FEE7 = "0000fee7-0000-1000-8000-00805f9b34fb"
 ZONE = ZoneInfo("America/Chicago")
 EPOCH_2000 = 946684800  # RingTime.kt: ring timestamps are seconds since 2000-01-01, local wall clock
+# Orbit DailySteps.CarryOver: totals stamped within 15m after local midnight belong to yesterday.
+STEPS_CARRYOVER = timedelta(minutes=15)
 
 # HistoryType from Commands.kt: requestSub only (deleteSub unused — read-only).
 HISTORY_TYPES = {
@@ -71,12 +73,37 @@ def decode_frame(b: bytes):
     return ftype, b[4:-2]
 
 
+def ring_instant(raw: int) -> datetime | None:
+    """RingTime.kt: seconds since 2000-01-01 local wall clock -> aware datetime in ZONE."""
+    if raw == 0:
+        return None
+    naive = datetime.fromtimestamp(EPOCH_2000 + raw, tz=timezone.utc).replace(tzinfo=None)
+    return naive.replace(tzinfo=ZONE)
+
+
 def ring_time(raw: int) -> str:
     """RingTime.kt: seconds since 2000-01-01 local wall clock -> ISO string."""
-    if raw == 0:
-        return "0 (unset/placeholder)"
-    dt = datetime.fromtimestamp(EPOCH_2000 + raw, tz=timezone.utc).replace(tzinfo=None)
-    return dt.replace(tzinfo=ZONE).isoformat()
+    dt = ring_instant(raw)
+    return "0 (unset/placeholder)" if dt is None else dt.isoformat()
+
+
+def daily_steps(
+    *,
+    all_totals: list[tuple[datetime, int]],
+    sport_buckets: list[tuple[datetime, int]],
+    now: datetime | None = None,
+) -> int:
+    """Orbit DailySteps.of: max(sum of today's SPORT buckets, max ALL STEPS_DAY_TOTAL for local day)."""
+    now = (now or datetime.now(ZONE))
+    now = now.replace(tzinfo=ZONE) if now.tzinfo is None else now.astimezone(ZONE)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1)
+    totals = [
+        v for t, v in all_totals
+        if (day_start + STEPS_CARRYOVER) <= t.astimezone(ZONE) < (day_end + STEPS_CARRYOVER)
+    ]
+    buckets = [v for t, v in sport_buckets if day_start <= t.astimezone(ZONE) < day_end]
+    return max(sum(buckets), max(totals) if totals else 0)
 
 
 def valid_hr(v): return 30 <= v <= 220          # Decoders.kt Validity
@@ -133,14 +160,20 @@ def decode_history(name: str, data: bytes):
         elif name == "ALL":
             # 20-byte records: ts@0, steps_day_total u16@4, hr@6, sys@7, dia@8, spo2@9, resp@10, hrv@11
             recs = []
+            totals: list[tuple[datetime, int]] = []
             for o in range(0, len(data), 20):
                 if o + 20 > len(data):
                     break
                 ts = int.from_bytes(data[o:o + 4], "little")
-                recs.append({"t": ring_time(ts), "steps_day_total": data[o + 4] | (data[o + 5] << 8),
+                steps = data[o + 4] | (data[o + 5] << 8)
+                inst = ring_instant(ts)
+                if inst is not None:
+                    totals.append((inst, steps))
+                recs.append({"t": ring_time(ts), "steps_day_total": steps,
                              "hr": data[o + 6], "spo2": data[o + 9], "resp": data[o + 10], "hrv": data[o + 11]})
             out["records"] = len(recs)
             out["sample_first_last"] = [recs[0], recs[-1]] if recs else None
+            out["steps_day_totals"] = totals
         elif name == "BODY":
             # 28-byte records: ts@0, hrv u8@6, stress u8@8
             n = len(data) // 28
@@ -148,7 +181,17 @@ def decode_history(name: str, data: bytes):
             out["note"] = "hrv/stress bytes present per Decoders.kt BODY layout" if n else None
         elif name == "SPORT":
             # 14-byte activity buckets (start, end, steps u16@8, dist u16@10, kcal u16@12)
-            out["records"] = len(data) // 14
+            buckets: list[tuple[datetime, int]] = []
+            for o in range(0, len(data), 14):
+                if o + 14 > len(data):
+                    break
+                start = int.from_bytes(data[o:o + 4], "little")
+                steps = data[o + 8] | (data[o + 9] << 8)
+                inst = ring_instant(start)
+                if inst is not None:
+                    buckets.append((inst, steps))
+            out["records"] = len(buckets)
+            out["sport_buckets"] = buckets
         elif name == "BLOOD":
             # 8-byte records: ts@0, sys@5, dia@6, hr@7
             recs = []
@@ -179,3 +222,23 @@ def self_test():
             if "delete frame" in str(e):
                 raise
     frame(0x0580, bytes([0]))  # history end/ack must NOT be blocked by the assert
+    # Orbit DailySteps.of: max(bucket sum, max day total); trailing 0 must not wipe the day.
+    day = datetime(2026, 12, 10, 18, 30, tzinfo=ZONE)
+    totals = [
+        (datetime(2026, 12, 10, 15, 0, tzinfo=ZONE), 8142),
+        (datetime(2026, 12, 10, 16, 0, tzinfo=ZONE), 10672),
+        (datetime(2026, 12, 10, 17, 0, tzinfo=ZONE), 10761),
+        (datetime(2026, 12, 10, 18, 31, tzinfo=ZONE), 0),
+    ]
+    buckets = [
+        (datetime(2026, 12, 10, 14, 0, tzinfo=ZONE), 228),
+        (datetime(2026, 12, 10, 14, 30, tzinfo=ZONE), 1240),
+        (datetime(2026, 12, 10, 15, 0, tzinfo=ZONE), 666),
+        (datetime(2026, 12, 10, 15, 30, tzinfo=ZONE), 1864),
+        (datetime(2026, 12, 10, 16, 0, tzinfo=ZONE), 72),
+        (datetime(2026, 12, 10, 16, 30, tzinfo=ZONE), 17),
+    ]
+    assert daily_steps(all_totals=totals, sport_buckets=buckets, now=day) == 10761
+    # After local midnight, yesterday's totals fall outside the carryover window.
+    next_day = datetime(2026, 12, 11, 0, 20, tzinfo=ZONE)
+    assert daily_steps(all_totals=totals, sport_buckets=buckets, now=next_day) == 0
