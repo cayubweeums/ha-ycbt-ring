@@ -23,6 +23,8 @@ LONG_RF_GAP_MINUTES = 45
 PRE_WAKE_WINDOW_MINUTES = 60
 PRE_WAKE_BURST_MINUTES = 5
 SERVICE_SYNC_NOW = "sync_now"
+# CDN firmware check cadence (installed version still comes from every BLE sync).
+FIRMWARE_CDN_CHECK_HOURS = 1
 # Skip connect storms when best recent RSSI is below this (dBm).
 MIN_CONNECT_RSSI = -90
 NO_RSSI_VALUE = -127
@@ -36,6 +38,7 @@ CONF_BEDTIME_END = "bedtime_end"
 # Completed sleep from 0x0504; debug_* captures in-progress experiment fields.
 SENSOR_KEYS = (
     "battery",
+    "firmware",
     "steps",
     "heart_rate",
     "spo2",
