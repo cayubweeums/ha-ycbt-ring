@@ -9,7 +9,7 @@ DEFAULT_SCAN_INTERVAL_MIN = 30
 CONF_ADDRESS = "address"
 CONF_SCAN_INTERVAL = "scan_interval"
 
-# Proven Phase-1 metrics (sleep deferred until SLEEP history OK).
+# Completed sleep from 0x0504; debug_* captures in-progress experiment fields.
 SENSOR_KEYS = (
     "battery",
     "steps",
@@ -18,5 +18,15 @@ SENSOR_KEYS = (
     "blood_pressure_systolic",
     "blood_pressure_diastolic",
     "hrv",
+    "sleep_duration_hours",
+    "sleep_start",
+    "sleep_end",
+    "debug_sleep_in_progress",
+    "debug_sleep_start",
+    "debug_sleep_duration_hours",
+    "debug_sleep_segment_count",
+    "debug_sleep_in_progress_count",
+    "debug_sleep_session_total",
+    "debug_sleep_history_bytes",
     "last_sync",
 )

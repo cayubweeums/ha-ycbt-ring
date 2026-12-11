@@ -25,9 +25,19 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Battery | deviceInfo |
 | Steps | history ALL |
 | Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
+| Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
+| Debug sleep * | in-progress / experimental SLEEP fields (`end <= start`) + history byte counts |
 | Last sync | coordinator |
 
-Sleep history is intentionally deferred until SLEEP pulls are reliable on your link.
+Completed sleep never writes into manual Health `sensor.sleep_duration_hours`. Debug sleep entities stay diagnostic so an overnight sync can capture a partial session if the ring exposes one.
+
+For overnight forensics, set the integration logger to debug (INFO already logs full SLEEP hex + every decoded session):
+
+```yaml
+logger:
+  logs:
+    custom_components.ycbt_ring: debug
+```
 
 ## Development
 

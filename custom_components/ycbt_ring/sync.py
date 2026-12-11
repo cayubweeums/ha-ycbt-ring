@@ -15,6 +15,7 @@ from .ycbt_protocol import (
     DATA_CHAR,
     END_SUB,
     HISTORY_GROUP,
+    HISTORY_TYPES,
     LIVE_FRAMES,
     MEASURE_GRACE_S,
     MEASURE_TYPICAL_S,
@@ -26,6 +27,7 @@ from .ycbt_protocol import (
     decode_frame,
     decode_history,
     frame,
+    sleep_state_from_sessions,
     valid_bp,
     valid_hr,
     valid_hrv,
@@ -34,8 +36,8 @@ from .ycbt_protocol import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# ALL first (coarse vitals), then dedicated types overwrite. Skip SLEEP/STRESS.
-HISTORY_FOR_SENSORS = ("ALL", "SPORT", "HEART", "BLOOD", "SPO2", "BODY")
+# SLEEP first (Orbit sync order). ALL first among vitals, then dedicated types overwrite.
+HISTORY_FOR_SENSORS = ("SLEEP", "ALL", "SPORT", "HEART", "BLOOD", "SPO2", "BODY")
 # Live overrides history. HRV live (~105s) only when BODY/ALL did not fill it.
 LIVE_FOR_SENSORS = ("HEART_RATE", "BLOOD_PRESSURE", "SPO2", "HRV")
 
@@ -67,16 +69,19 @@ def _apply_history_vitals(state: dict[str, Any], name: str, decoded: dict[str, A
 
 
 async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]:
-    """Read battery/steps/history vitals (+ live override unless quick)."""
+    """Read battery/steps/history vitals/sleep (+ live override unless quick)."""
     state: dict[str, Any] = {}
     replies: asyncio.Queue[bytes] = asyncio.Queue()
     pending: list[tuple[int, bytes]] = []
     expected_type = [0]
 
     def on_notify(_: Any, data: bytes) -> None:
-        replies.put_nowait(bytes(data))
+        raw = bytes(data)
+        _LOGGER.debug("RX %s", raw.hex())
+        replies.put_nowait(raw)
 
     async def safe_write(payload: bytes) -> bool:
+        _LOGGER.debug("TX %s", payload.hex())
         for attempt in range(4):
             try:
                 await client.write_gatt_char(CMD_CHAR, payload, response=True)
@@ -86,6 +91,7 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
         return False
 
     async def send_wait(payload: bytes, timeout: float = COMMAND_TIMEOUT) -> None:
+        _LOGGER.debug("TX %s", payload.hex())
         for attempt in range(4):
             try:
                 await client.write_gatt_char(CMD_CHAR, payload, response=True)
@@ -121,6 +127,7 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
         return None
 
     try:
+        _LOGGER.info("sync start quick=%s", quick)
         await client.start_notify(CMD_CHAR, on_notify)
         await client.start_notify(DATA_CHAR, on_notify)
 
@@ -150,15 +157,22 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
         if info and len(info) >= 6:
             state["battery"] = info[5]
             state["firmware"] = f"{info[3]}.{info[2]}"
+            _LOGGER.info(
+                "deviceInfo battery=%s firmware=%s raw=%s",
+                state["battery"],
+                state["firmware"],
+                info.hex(),
+            )
+        else:
+            _LOGGER.info("deviceInfo missing/short payload=%s", None if info is None else info.hex())
 
         # Orbit DailySteps: max(SPORT bucket sum, max ALL STEPS_DAY_TOTAL) for local day.
         all_totals: list[tuple[datetime, int]] = []
         sport_buckets: list[tuple[datetime, int]] = []
         for name in HISTORY_FOR_SENSORS:
-            from .ycbt_protocol import HISTORY_TYPES
-
             sub = HISTORY_TYPES[name]
             req = frame((HISTORY_GROUP << 8) | sub)
+            _LOGGER.info("history request %s ftype=0x%04x tx=%s", name, (HISTORY_GROUP << 8) | sub, req.hex())
             pending.clear()
             await safe_write(req)
             buf = bytearray()
@@ -183,14 +197,30 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                 s = ftype & 0xFF
                 if s == sub and not header_seen:
                     header_seen = True
+                    _LOGGER.info(
+                        "history %s header bytes=%s payload=%s",
+                        name,
+                        len(body),
+                        body.hex(),
+                    )
                     if len(body) <= NO_DATA_MAX_PAYLOAD:
+                        _LOGGER.info("history %s NO DATA", name)
                         break
                     started = True
                 elif started and s == END_SUB:
                     end = body
+                    _LOGGER.info("history %s end payload=%s", name, body.hex())
                 elif started:
                     buf.extend(body)
+                    _LOGGER.debug("history %s block sub=0x%02x +%s total=%s", name, s, len(body), len(buf))
             if not header_seen or end is None:
+                _LOGGER.info(
+                    "history %s incomplete header_seen=%s end=%s buf=%s",
+                    name,
+                    header_seen,
+                    None if end is None else end.hex(),
+                    len(buf),
+                )
                 continue
             ok = (
                 len(end) >= 6
@@ -198,35 +228,69 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                 and crc16(bytes(buf)) == (end[4] | (end[5] << 8))
             )
             await safe_write(frame(0x0580, bytes([0 if ok else 4])))
+            _LOGGER.info("history %s assemble ok=%s bytes=%s", name, ok, len(buf))
             if not ok:
+                _LOGGER.warning("history %s CRC/length fail end=%s", name, end.hex())
                 continue
             decoded_hist = decode_history(name, bytes(buf))
-            if name == "ALL":
+            if name == "SLEEP":
+                # Overnight forensics: always keep the full SLEEP blob + every session.
+                _LOGGER.info("SLEEP raw_hex=%s", bytes(buf).hex())
+                sessions = decoded_hist.get("sleep_sessions") or []
+                _LOGGER.info(
+                    "SLEEP decoded sessions=%s trailing=%s malformed_at=%s decode_error=%s",
+                    len(sessions),
+                    decoded_hist.get("trailing_bytes"),
+                    decoded_hist.get("malformed_at"),
+                    decoded_hist.get("decode_error"),
+                )
+                for i, sess in enumerate(sessions):
+                    summary = {k: v for k, v in sess.items() if k != "segments"}
+                    _LOGGER.info("SLEEP session[%s]=%s", i, summary)
+                    _LOGGER.info("SLEEP session[%s].segments=%s", i, sess.get("segments"))
+                state.update(sleep_state_from_sessions(sessions))
+                state["debug_sleep_history_bytes"] = len(buf)
+            elif name == "ALL":
                 all_totals.extend(decoded_hist.get("steps_day_totals") or [])
+                _LOGGER.info("ALL records=%s last_valid=%s", decoded_hist.get("records"), decoded_hist.get("last_valid"))
+                _apply_history_vitals(state, name, decoded_hist)
             elif name == "SPORT":
                 sport_buckets.extend(decoded_hist.get("sport_buckets") or [])
-            _apply_history_vitals(state, name, decoded_hist)
+                _LOGGER.info("SPORT buckets=%s", decoded_hist.get("records"))
+            else:
+                _LOGGER.info(
+                    "%s records=%s last_valid=%s decode_error=%s",
+                    name,
+                    decoded_hist.get("records"),
+                    decoded_hist.get("last_valid"),
+                    decoded_hist.get("decode_error"),
+                )
+                _apply_history_vitals(state, name, decoded_hist)
 
         if all_totals or sport_buckets:
             state["steps"] = daily_steps(
                 all_totals=all_totals, sport_buckets=sport_buckets, now=datetime.now(ZONE)
             )
+            _LOGGER.info("steps=%s", state["steps"])
 
         if not quick:
             for kind in LIVE_FOR_SENSORS:
                 # Skip expensive HRV live when BODY/ALL history already filled it.
                 if kind == "HRV" and "hrv" in state:
+                    _LOGGER.info("skip live HRV; history already set hrv=%s", state["hrv"])
                     continue
                 mtype = MEASURE_TYPES[kind]
                 live_type = LIVE_FRAMES[kind]
                 typical = MEASURE_TYPICAL_S[kind]
                 values: list[dict[str, Any]] = []
                 done_status = None
+                _LOGGER.info("live measure start %s mtype=%s typical=%ss", kind, mtype, typical)
                 try:
                     if kind == "HEART_RATE":
                         await command(0x0309, bytes([1, 1, 2]))
                     start = await command(0x032F, bytes([1, mtype]))
                     ack = start[0] if start else None
+                    _LOGGER.info("live %s start ack=%s payload=%s", kind, ack, None if start is None else start.hex())
                     if ack not in (0, None):
                         continue
                     deadline = time.monotonic() + typical + MEASURE_GRACE_S
@@ -244,8 +308,10 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                         ftype, body = decoded
                         if ftype == live_type and body:
                             values.append({"bpm_or_val": body[0], "raw": body.hex()})
+                            _LOGGER.debug("live %s sample %s", kind, body.hex())
                         elif ftype == 0x040E and len(body) >= 2:
                             done_status = body[1]
+                            _LOGGER.info("live %s done status=%s payload=%s", kind, done_status, body.hex())
                 finally:
                     try:
                         await safe_write(frame(0x032F, bytes([0, mtype])))
@@ -254,8 +320,10 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                     except Exception:
                         pass
                 if not values:
+                    _LOGGER.info("live %s no samples", kind)
                     continue
                 last = int(values[-1]["bpm_or_val"])
+                _LOGGER.info("live %s samples=%s last=%s raw=%s", kind, len(values), last, values[-1]["raw"])
                 if kind == "HEART_RATE" and valid_hr(last):
                     state["heart_rate"] = last
                 elif kind == "SPO2" and valid_spo2(last):
@@ -278,4 +346,10 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
             pass
 
     state["last_sync"] = datetime.now(timezone.utc)
+    summary = {
+        k: v
+        for k, v in state.items()
+        if k not in ("sleep_extra", "debug_sleep_extra")
+    }
+    _LOGGER.info("sync complete %s", summary)
     return state

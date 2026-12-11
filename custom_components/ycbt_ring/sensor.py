@@ -8,7 +8,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfPressure
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfPressure, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo, format_mac
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -61,6 +61,66 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         translation_key="hrv",
         native_unit_of_measurement="ms",
         state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="sleep_duration_hours",
+        translation_key="sleep_duration_hours",
+        native_unit_of_measurement=UnitOfTime.HOURS,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="sleep_start",
+        translation_key="sleep_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+    ),
+    SensorEntityDescription(
+        key="sleep_end",
+        translation_key="sleep_end",
+        device_class=SensorDeviceClass.TIMESTAMP,
+    ),
+    SensorEntityDescription(
+        key="debug_sleep_in_progress",
+        translation_key="debug_sleep_in_progress",
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_sleep_start",
+        translation_key="debug_sleep_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_sleep_duration_hours",
+        translation_key="debug_sleep_duration_hours",
+        native_unit_of_measurement=UnitOfTime.HOURS,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_sleep_segment_count",
+        translation_key="debug_sleep_segment_count",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_sleep_in_progress_count",
+        translation_key="debug_sleep_in_progress_count",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_sleep_session_total",
+        translation_key="debug_sleep_session_total",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_sleep_history_bytes",
+        translation_key="debug_sleep_history_bytes",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="last_sync",
@@ -116,11 +176,11 @@ class YcbtRingSensor(CoordinatorEntity[YcbtRingCoordinator], SensorEntity):
     def _apply_data(self) -> None:
         data = self.coordinator.data or {}
         key = self.entity_description.key
-        value = data.get(key)
-        if key == "last_sync":
-            self._attr_native_value = value
-        else:
-            self._attr_native_value = value
+        self._attr_native_value = data.get(key)
+        if key == "sleep_duration_hours":
+            self._attr_extra_state_attributes = data.get("sleep_extra") or {}
+        elif key == "debug_sleep_in_progress":
+            self._attr_extra_state_attributes = data.get("debug_sleep_extra") or {}
         fw = data.get("firmware")
         if fw:
             info = dict(self._attr_device_info or {})

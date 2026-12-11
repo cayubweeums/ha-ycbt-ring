@@ -140,9 +140,15 @@ def decode_history(name: str, data: bytes):
                     dur = data[s + 5] | (data[s + 6] << 8) | (data[s + 7] << 16)
                     segs.append({"stage": stage, "start": ring_time(ts), "duration_sec": dur})
                 # KEY EXPERIMENT FIELD: end_raw==0 or end<=start would mean an in-progress record exists on-ring
-                sessions.append({"start": ring_time(start_raw), "end": ring_time(end_raw),
-                                 "end_raw": end_raw, "in_progress_flag": (end_raw <= start_raw),
-                                 "segment_count": len(segs), "segments": segs[:30]})
+                sessions.append({
+                    "start": ring_time(start_raw),
+                    "end": ring_time(end_raw),
+                    "start_raw": start_raw,
+                    "end_raw": end_raw,
+                    "in_progress_flag": (end_raw <= start_raw),
+                    "segment_count": len(segs),
+                    "segments": segs,
+                })
                 o += ln
             out["sleep_sessions"] = sessions
         elif name in ("HEART", "SPO2"):
@@ -241,6 +247,60 @@ def decode_history(name: str, data: bytes):
     return out
 
 
+def _stage_minutes(segments: list) -> dict[str, int]:
+    keys = {"DEEP": "deep_minutes", "LIGHT": "light_minutes", "REM": "rem_minutes", "AWAKE": "awake_minutes"}
+    out = {"deep_minutes": 0, "light_minutes": 0, "rem_minutes": 0, "awake_minutes": 0}
+    for seg in segments or []:
+        k = keys.get(seg.get("stage"))
+        if k:
+            out[k] += int(seg.get("duration_sec") or 0) // 60
+    return out
+
+
+def sleep_state_from_sessions(sessions: list) -> dict:
+    """Map SLEEP history sessions to HA state keys (completed + debug in-progress)."""
+    completed = [s for s in sessions if not s.get("in_progress_flag")]
+    in_progress = [s for s in sessions if s.get("in_progress_flag")]
+    out = {
+        "debug_sleep_in_progress": bool(in_progress),
+        "debug_sleep_in_progress_count": len(in_progress),
+        "debug_sleep_session_total": len(sessions),
+        "debug_sleep_completed_count": len(completed),
+    }
+    if completed:
+        last = max(completed, key=lambda s: int(s.get("end_raw") or 0))
+        start_dt = ring_instant(int(last["start_raw"]))
+        end_dt = ring_instant(int(last["end_raw"]))
+        if start_dt and end_dt and end_dt > start_dt:
+            out["sleep_duration_hours"] = round((end_dt - start_dt).total_seconds() / 3600.0, 2)
+            out["sleep_start"] = start_dt
+            out["sleep_end"] = end_dt
+        segs = last.get("segments") or []
+        out["sleep_extra"] = {
+            **_stage_minutes(segs),
+            "segment_count": last.get("segment_count", len(segs)),
+            "completed_sessions": len(completed),
+        }
+    if in_progress:
+        cur = max(in_progress, key=lambda s: int(s.get("start_raw") or 0))
+        start_dt = ring_instant(int(cur["start_raw"]))
+        segs = cur.get("segments") or []
+        seg_secs = sum(int(s.get("duration_sec") or 0) for s in segs)
+        out["debug_sleep_start"] = start_dt
+        if seg_secs:
+            out["debug_sleep_duration_hours"] = round(seg_secs / 3600.0, 2)
+        out["debug_sleep_segment_count"] = cur.get("segment_count", len(segs))
+        out["debug_sleep_extra"] = {
+            "start_raw": cur.get("start_raw"),
+            "end_raw": cur.get("end_raw"),
+            "start": cur.get("start"),
+            "end": cur.get("end"),
+            "stage_minutes": _stage_minutes(segs),
+            "segments": segs[:80],
+        }
+    return out
+
+
 def self_test():
     """Assert-based check against FrameTest.kt vectors."""
     assert frame(0x0200, bytes.fromhex("4743")).hex() == "0200080047436fec", "CRC vector 1 failed"
@@ -293,3 +353,20 @@ def self_test():
     # second record zeros vitals — last_valid must keep first
     assert decode_history("ALL", bytes(all20))["last_valid"]["heart_rate"] == 65
     assert decode_history("ALL", bytes(all20))["last_valid"]["hrv"] == 55
+    # SLEEP: completed (end>start) vs in-progress (end<=start) for HA prod/debug split.
+    sleep_buf = bytearray(40)
+    sleep_buf[2], sleep_buf[3] = 20, 0  # len=20 header only
+    sleep_buf[4:8] = (1000).to_bytes(4, "little")
+    sleep_buf[8:12] = (4600).to_bytes(4, "little")  # 1.0h
+    sleep_buf[22], sleep_buf[23] = 20, 0
+    sleep_buf[24:28] = (5000).to_bytes(4, "little")
+    sleep_buf[28:32] = (0).to_bytes(4, "little")  # in progress
+    decoded_sleep = decode_history("SLEEP", bytes(sleep_buf))
+    assert len(decoded_sleep["sleep_sessions"]) == 2
+    assert decoded_sleep["sleep_sessions"][0]["in_progress_flag"] is False
+    assert decoded_sleep["sleep_sessions"][1]["in_progress_flag"] is True
+    st = sleep_state_from_sessions(decoded_sleep["sleep_sessions"])
+    assert st["sleep_duration_hours"] == 1.0
+    assert st["debug_sleep_in_progress"] is True
+    assert st["debug_sleep_in_progress_count"] == 1
+    assert st["debug_sleep_completed_count"] == 1
