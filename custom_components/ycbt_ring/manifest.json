@@ -5,6 +5,7 @@
     { "local_name": "TK5*" },
     { "service_uuid": "be940000-7333-be46-b7ae-689e71722bd5" }
   ],
+  "categories": ["health_wellbeing"],
   "codeowners": ["@cayubweeums"],
   "config_flow": true,
   "connectivity": ["bluetooth"],
@@ -14,5 +15,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/cayubweeums/ha-ycbt-ring/issues",
   "requirements": [],
-  "version": "0.1.1"
+  "version": "0.1.2"
 }
