@@ -23,9 +23,12 @@ from .const import (
     MIN_CONNECT_RSSI,
     POST_WAKE_BURST_MINUTES,
     POST_WAKE_BURST_POLLS,
+    PRE_WAKE_BURST_MINUTES,
     RF_BACKOFF_MAX_STREAK,
     RF_BACKOFF_MINUTES,
+    compute_awaiting_finalize,
     format_scanner_rank_log,
+    in_pre_wake_window,
     in_post_wake_window,
     is_gatt_characteristic_missing,
     is_rssi_too_weak,
@@ -33,6 +36,7 @@ from .const import (
     next_poll_minutes_after_outcome,
     rank_scanner_rows,
     resolve_scan_interval_minutes,
+    sleep_fingerprint,
 )
 from .sync import collect_metrics
 
@@ -126,6 +130,9 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if in_post_wake_window(now, self.bedtime_end):
                 minutes = min(minutes, POST_WAKE_BURST_MINUTES)
                 reason = "post_wake_window"
+            elif in_pre_wake_window(now, self.bedtime_end) and night:
+                minutes = min(minutes, PRE_WAKE_BURST_MINUTES)
+                reason = "pre_wake_window"
             elif self._burst_remaining > 0:
                 minutes = min(minutes, POST_WAKE_BURST_MINUTES)
                 self._burst_remaining -= 1
@@ -217,11 +224,15 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             format_scanner_rank_log(ranked),
         )
         best_rssi = ranked[0][1] if ranked else None
+        best_source = ranked[0][0] if ranked else None
         if is_rssi_too_weak(best_rssi):
-            raise UpdateFailed(
+            err = UpdateFailed(
                 f"Ring {self.address} best RSSI {best_rssi} dBm below gate "
                 f"{MIN_CONNECT_RSSI}; skipping connect"
             )
+            err.ycbt_ble_rssi = best_rssi  # type: ignore[attr-defined]
+            err.ycbt_ble_source = best_source  # type: ignore[attr-defined]
+            raise err
 
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
@@ -258,8 +269,11 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _collect_with_gatt_retry(self, client: Any, *, quick: bool) -> dict[str, Any]:
         """collect_metrics once; on missing characteristic clear cache and retry once."""
+        prior_fp = sleep_fingerprint(self.data)
         try:
-            return await collect_metrics(client, quick=quick)
+            return await collect_metrics(
+                client, quick=quick, prior_sleep_fingerprint=prior_fp
+            )
         except Exception as err:
             if not is_gatt_characteristic_missing(err):
                 raise
@@ -280,17 +294,47 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception:
                 pass
             client, _, _ = await self._connect()
-            return await collect_metrics(client, quick=quick)
+            return await collect_metrics(
+                client,
+                quick=quick,
+                prior_sleep_fingerprint=sleep_fingerprint(self.data),
+            )
+
+    def _attach_radio(self, data: dict[str, Any], err: BaseException | None = None,
+                      ble_rssi: int | None = None, ble_source: str | None = None) -> None:
+        if ble_rssi is None and err is not None:
+            ble_rssi = getattr(err, "ycbt_ble_rssi", None)
+        if ble_source is None and err is not None:
+            ble_source = getattr(err, "ycbt_ble_source", None)
+        if ble_rssi is not None:
+            data["ble_rssi"] = ble_rssi
+        if ble_source is not None:
+            data["ble_source"] = ble_source
+
+    def _set_awaiting_finalize(self, data: dict[str, Any], now: datetime | None = None) -> None:
+        now = now or dt_util.now()
+        sleep_end = data.get("sleep_end")
+        if not isinstance(sleep_end, datetime):
+            sleep_end = None
+        data["debug_awaiting_finalize"] = compute_awaiting_finalize(
+            now,
+            bedtime_start=self.bedtime_start,
+            bedtime_end=self.bedtime_end,
+            sleep_end=sleep_end,
+        )
 
     async def _async_update_data(self) -> dict[str, Any]:
         quick = self._quick_first
         ble_rssi: int | None = None
         ble_source: str | None = None
+        prior_fp = sleep_fingerprint(self.data)
         try:
             client, ble_rssi, ble_source = await self._connect()
         except Exception as err:
             self._apply_schedule(failed=True)
             failed = self._failure_snapshot(err)
+            self._attach_radio(failed, err=err)
+            self._set_awaiting_finalize(failed)
             self._log_sync_outcome(
                 ok=False,
                 rssi=failed.get("ble_rssi"),
@@ -309,10 +353,8 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.exception("Sync failed for %s", self.address)
             self._apply_schedule(failed=True)
             failed = self._failure_snapshot(err)
-            if ble_rssi is not None:
-                failed["ble_rssi"] = ble_rssi
-            if ble_source is not None:
-                failed["ble_source"] = ble_source
+            self._attach_radio(failed, ble_rssi=ble_rssi, ble_source=ble_source)
+            self._set_awaiting_finalize(failed)
             self._log_sync_outcome(
                 ok=False,
                 rssi=failed.get("ble_rssi"),
@@ -328,15 +370,32 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data = merge_sync_state(self.data, fresh)
         data["debug_sync_ok"] = True
         data["debug_last_error"] = None
-        if ble_rssi is not None:
-            data["ble_rssi"] = ble_rssi
-        if ble_source is not None:
-            data["ble_source"] = ble_source
+        self._attach_radio(data, ble_rssi=ble_rssi, ble_source=ble_source)
         # last_sync from collect_metrics is the success timestamp; mirror it.
         success_at = data.get("last_sync") or datetime.now(timezone.utc)
         data["last_sync"] = success_at
         data["last_sync_success"] = success_at
         data["last_sync_attempt"] = success_at
+        self._set_awaiting_finalize(data)
+        new_fp = sleep_fingerprint(data)
+        if prior_fp != new_fp and data.get("sleep_end") is not None:
+            _LOGGER.info(
+                "new_completed_sleep address=%s duration=%s start=%s end=%s "
+                "history_bytes=%s sessions=%s",
+                self.address,
+                data.get("sleep_duration_hours"),
+                data.get("sleep_start"),
+                data.get("sleep_end"),
+                data.get("debug_sleep_history_bytes"),
+                data.get("debug_sleep_session_total"),
+            )
+        elif prior_fp != new_fp:
+            _LOGGER.info(
+                "sleep_history_changed address=%s history_bytes=%s sessions=%s",
+                self.address,
+                data.get("debug_sleep_history_bytes"),
+                data.get("debug_sleep_session_total"),
+            )
         self._log_sync_outcome(
             ok=True,
             rssi=data.get("ble_rssi"),

@@ -383,7 +383,9 @@ def self_test():
     assert completed_only["debug_sleep_extra"] == {}
     # Partial sync overlay keeps prior sleep/steps when fresh omits them.
     from .const import (
+        compute_awaiting_finalize,
         format_scanner_rank_log,
+        in_pre_wake_window,
         in_post_wake_window,
         is_gatt_characteristic_missing,
         is_rssi_too_weak,
@@ -391,6 +393,7 @@ def self_test():
         minutes_since_hhmm,
         next_poll_minutes_after_outcome,
         rank_scanner_rows,
+        sleep_fingerprint,
     )
 
     mins, streak = next_poll_minutes_after_outcome(
@@ -422,6 +425,22 @@ def self_test():
     assert is_rssi_too_weak(-91)
     assert not is_rssi_too_weak(-90)
     assert not is_rssi_too_weak(None)  # unknown RSSI is not gated
+    assert in_pre_wake_window(datetime(2026, 12, 11, 6, 30), "07:00")
+    assert not in_pre_wake_window(datetime(2026, 12, 11, 5, 0), "07:00")
+    night = datetime(2026, 12, 11, 2, 0)
+    prior_end = datetime(2026, 12, 10, 7, 0)
+    assert compute_awaiting_finalize(
+        night, bedtime_start="22:00", bedtime_end="07:00", sleep_end=prior_end
+    )
+    assert not compute_awaiting_finalize(
+        night,
+        bedtime_start="22:00",
+        bedtime_end="07:00",
+        sleep_end=datetime(2026, 12, 11, 6, 59),
+    )
+    assert sleep_fingerprint({"sleep_end": prior_end, "debug_sleep_history_bytes": 100}) != sleep_fingerprint(
+        {"sleep_end": prior_end, "debug_sleep_history_bytes": 200}
+    )
 
     prior = {
         "battery": 80,

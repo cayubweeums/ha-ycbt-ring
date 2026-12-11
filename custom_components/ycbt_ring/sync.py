@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from .const import sleep_fingerprint
 from .ycbt_protocol import (
     ATTEMPTS,
     CMD_CHAR,
@@ -68,7 +69,12 @@ def _apply_history_vitals(state: dict[str, Any], name: str, decoded: dict[str, A
         state["hrv"] = last["hrv"]
 
 
-async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]:
+async def collect_metrics(
+    client: Any,
+    *,
+    quick: bool = False,
+    prior_sleep_fingerprint: tuple[Any, ...] | None = None,
+) -> dict[str, Any]:
     """Read battery/steps/history vitals/sleep (+ live override unless quick)."""
     state: dict[str, Any] = {}
     replies: asyncio.Queue[bytes] = asyncio.Queue()
@@ -235,22 +241,32 @@ async def collect_metrics(client: Any, *, quick: bool = False) -> dict[str, Any]
                 continue
             decoded_hist = decode_history(name, bytes(buf))
             if name == "SLEEP":
-                # Overnight forensics: always keep the full SLEEP blob + every session.
-                _LOGGER.info("SLEEP raw_hex=%s", bytes(buf).hex())
                 sessions = decoded_hist.get("sleep_sessions") or []
+                state.update(sleep_state_from_sessions(sessions))
+                state["debug_sleep_history_bytes"] = len(buf)
+                fp = sleep_fingerprint(state)
+                sleep_changed = prior_sleep_fingerprint is None or fp != prior_sleep_fingerprint
+                raw_hex = bytes(buf).hex()
+                # Full blob only when history rotates / first sight; otherwise DEBUG.
+                if sleep_changed:
+                    _LOGGER.info("SLEEP raw_hex=%s", raw_hex)
+                else:
+                    _LOGGER.debug("SLEEP raw_hex=%s", raw_hex)
                 _LOGGER.info(
-                    "SLEEP decoded sessions=%s trailing=%s malformed_at=%s decode_error=%s",
+                    "SLEEP decoded sessions=%s trailing=%s malformed_at=%s decode_error=%s changed=%s",
                     len(sessions),
                     decoded_hist.get("trailing_bytes"),
                     decoded_hist.get("malformed_at"),
                     decoded_hist.get("decode_error"),
+                    sleep_changed,
                 )
                 for i, sess in enumerate(sessions):
                     summary = {k: v for k, v in sess.items() if k != "segments"}
                     _LOGGER.info("SLEEP session[%s]=%s", i, summary)
-                    _LOGGER.info("SLEEP session[%s].segments=%s", i, sess.get("segments"))
-                state.update(sleep_state_from_sessions(sessions))
-                state["debug_sleep_history_bytes"] = len(buf)
+                    if sleep_changed:
+                        _LOGGER.info("SLEEP session[%s].segments=%s", i, sess.get("segments"))
+                    else:
+                        _LOGGER.debug("SLEEP session[%s].segments=%s", i, sess.get("segments"))
             elif name == "ALL":
                 all_totals.extend(decoded_hist.get("steps_day_totals") or [])
                 _LOGGER.info("ALL records=%s last_valid=%s", decoded_hist.get("records"), decoded_hist.get("last_valid"))
