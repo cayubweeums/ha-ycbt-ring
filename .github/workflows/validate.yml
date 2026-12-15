@@ -19,3 +19,37 @@ jobs:
         uses: hacs/action@main
         with:
           category: integration
+
+  # Cut a GitHub release from manifest.json only after Validate is green on main.
+  # Failed/cancelled hassfest or hacs skip this job (needs). Existing tags are a no-op.
+  release:
+    name: Release
+    needs: [hassfest, hacs]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read manifest version
+        id: ver
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('custom_components/ycbt_ring/manifest.json'))['version'])")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Create release if tag is new
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping"
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --target "${{ github.sha }}" \
+            --title "$TAG" \
+            --generate-notes
