@@ -30,6 +30,11 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
+        key="firmware",
+        translation_key="firmware",
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
         key="steps",
         translation_key="steps",
         state_class=SensorStateClass.TOTAL_INCREASING,
@@ -252,8 +257,3 @@ class YcbtRingSensor(CoordinatorEntity[YcbtRingCoordinator], SensorEntity):
             self._attr_extra_state_attributes = attrs
         elif key == "debug_sleep_in_progress":
             self._attr_extra_state_attributes = data.get("debug_sleep_extra") or {}
-        fw = data.get("firmware")
-        if fw:
-            info = dict(self._attr_device_info or {})
-            info["sw_version"] = str(fw)
-            self._attr_device_info = DeviceInfo(**info)
