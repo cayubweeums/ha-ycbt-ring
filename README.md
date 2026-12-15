@@ -23,6 +23,8 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Entity | Source |
 | --- | --- |
 | Battery | deviceInfo |
+| Firmware (sensor) | deviceInfo `0x0200` — live installed version; also writes device-registry `sw_version` on each successful sync |
+| Firmware (update) | hourly SmartHealth CDN plist check (`TK5.plist`) vs installed; Install downloads stock zip (AE00 flash gated until native auth is in-tree) |
 | Steps | history ALL |
 | Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
@@ -72,4 +74,5 @@ Protocol self-check:
 
 ```bash
 python -c "from custom_components.ycbt_ring.ycbt_protocol import self_test; self_test(); print('ok')"
+python tests/test_firmware_cdn.py
 ```

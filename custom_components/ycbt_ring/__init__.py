@@ -28,7 +28,7 @@ from .coordinator import YcbtRingCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.SENSOR, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BUTTON, Platform.UPDATE]
 
 type YcbtConfigEntry = ConfigEntry[YcbtRingCoordinator]
 
@@ -72,6 +72,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: YcbtConfigEntry) -> bool
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # First refresh runs before entities create the device; sync registry now.
+    coordinator.async_sync_sw_version()
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
     if not hass.services.has_service(DOMAIN, SERVICE_SYNC_NOW):
