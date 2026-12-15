@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -83,6 +85,27 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         key="sleep_end",
         translation_key="sleep_end",
         device_class=SensorDeviceClass.TIMESTAMP,
+    ),
+    SensorEntityDescription(
+        key="sleep_stage",
+        translation_key="sleep_stage",
+    ),
+    SensorEntityDescription(
+        key="sleep_stage_code",
+        translation_key="sleep_stage_code",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_device_log_ok",
+        translation_key="debug_device_log_ok",
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="debug_device_log_line_count",
+        translation_key="debug_device_log_line_count",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="debug_sleep_in_progress",
@@ -223,5 +246,14 @@ class YcbtRingSensor(CoordinatorEntity[YcbtRingCoordinator], SensorEntity):
         self._attr_native_value = data.get(key)
         if key == "sleep_duration_hours":
             self._attr_extra_state_attributes = data.get("sleep_extra") or {}
+        elif key == "sleep_stage":
+            attrs: dict[str, Any] = {}
+            if data.get("sleep_stage_code") is not None:
+                attrs["code"] = data.get("sleep_stage_code")
+            if data.get("debug_device_log_stage_line"):
+                attrs["device_log_line"] = data.get("debug_device_log_stage_line")
+            if data.get("debug_device_log_s_count") is not None:
+                attrs["s_count"] = data.get("debug_device_log_s_count")
+            self._attr_extra_state_attributes = attrs
         elif key == "debug_sleep_in_progress":
             self._attr_extra_state_attributes = data.get("debug_sleep_extra") or {}

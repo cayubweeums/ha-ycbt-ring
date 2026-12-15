@@ -9,7 +9,9 @@ Safety rules (inherited, never relaxed):
 - frame() refuses 0x054x history-delete frames. Read-only sync only.
 - setUserInfo is NOT sent (profile stays as-is on the ring).
 """
+import re
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 SERVICE = "be940000-7333-be46-b7ae-689e71722bd5"
@@ -36,6 +38,11 @@ MEASURE_TYPES = {"HEART_RATE": 0, "BLOOD_PRESSURE": 1, "SPO2": 2, "HRV": 10, "ST
 LIVE_FRAMES = {"HEART_RATE": 0x0601, "SPO2": 0x0602, "BLOOD_PRESSURE": 0x0603, "HRV": 0x0603, "STRESS": 0x0610}
 MEASURE_TYPICAL_S = {"HEART_RATE": 30, "SPO2": 45, "HRV": 75, "STRESS": 60, "BLOOD_PRESSURE": 50}
 MEASURE_GRACE_S = 30  # YcbtDriver.kt measureGrace
+DEVICE_LOG = 0x0208  # GetDeviceLog — FatFS USERLOG journal (stock FSM + optional CFW S:N)
+DEVICE_LOG_WAIT_S = 6.0
+# Intentional CFW mirrors live stage byte (2..6) as USERLOG "S:%u"; stock has no S: lines.
+SLEEP_STAGE_NAMES = {2: "light", 3: "deep", 4: "rem", 5: "awake", 6: "end"}
+_CFW_STAGE_RE = re.compile(r"(?:^|[^A-Za-z0-9])S:([2-6])(?:[^0-9]|$)")
 
 
 def crc16(data: bytes, seed: int = 0xFFFF) -> int:
@@ -71,6 +78,54 @@ def decode_frame(b: bytes):
         return None
     ftype = (b[0] << 8) | b[1]
     return ftype, b[4:-2]
+
+
+def device_log_payload_text(payload: bytes) -> str:
+    """ASCII from one GetDeviceLog body (skip short ACK; strip leading type byte)."""
+    if len(payload) <= 2:
+        return ""
+    body = payload[1:] if payload[0] in (0x02, 0xFF) else payload
+    return "".join(chr(b) if 32 <= b < 127 else "\n" for b in body)
+
+
+def extract_device_log_lines(payloads: list[bytes]) -> list[str]:
+    """Flatten 0x0208 reply bodies into stripped journal lines."""
+    text = "\n".join(device_log_payload_text(p) for p in payloads)
+    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+
+def is_device_log_final_payload(payload: bytes) -> bool:
+    """True when the USERLOG stream marks the final record (leading 0xFF)."""
+    return bool(payload) and payload[0] == 0xFF
+
+
+def sleep_stage_from_device_log(lines: list[str] | str) -> dict[str, Any]:
+    """Parse optional CFW USERLOG S:2..S:6. Stock journals without S: stay unknown."""
+    if isinstance(lines, str):
+        line_list = [ln.strip() for ln in lines.splitlines() if ln.strip()]
+    else:
+        line_list = list(lines)
+    blob = "\n".join(line_list)
+    matches = list(_CFW_STAGE_RE.finditer(blob))
+    if not matches:
+        return {
+            "sleep_stage": None,
+            "sleep_stage_code": None,
+            "debug_device_log_stage_line": None,
+            "debug_device_log_s_count": 0,
+        }
+    code = int(matches[-1].group(1))
+    last_line = None
+    for ln in reversed(line_list):
+        if _CFW_STAGE_RE.search(ln):
+            last_line = ln
+            break
+    return {
+        "sleep_stage": SLEEP_STAGE_NAMES[code],
+        "sleep_stage_code": code,
+        "debug_device_log_stage_line": last_line,
+        "debug_device_log_s_count": len(matches),
+    }
 
 
 def ring_instant(raw: int) -> datetime | None:
@@ -441,6 +496,24 @@ def self_test():
     assert sleep_fingerprint({"sleep_end": prior_end, "debug_sleep_history_bytes": 100}) != sleep_fingerprint(
         {"sleep_end": prior_end, "debug_sleep_history_bytes": 200}
     )
+
+    # GetDeviceLog / optional CFW S:N — stock FatFS lines alone stay unknown.
+    assert extract_device_log_lines([bytes.fromhex("0174")]) == []
+    stock_pl = b"\x02Log 4: <2026-12-14 06:29:19> [V1.20-1]Awake->Asleep: 06:29:19 \n"
+    stock_lines = extract_device_log_lines([stock_pl])
+    assert any("Awake->Asleep" in ln for ln in stock_lines)
+    assert sleep_stage_from_device_log(stock_lines)["sleep_stage"] is None
+    cfw_lines = [
+        "Log 1: <2026-12-15 23:00:00> [V1.22-1]fatfs_record_history",
+        "Log 2: <2026-12-15 23:10:00> [V1.22-1]S:2",
+        "Log 3: <2026-12-15 23:40:00> [V1.22-1]S:3",
+    ]
+    cfw = sleep_stage_from_device_log(cfw_lines)
+    assert cfw["sleep_stage"] == "deep" and cfw["sleep_stage_code"] == 3
+    assert cfw["debug_device_log_s_count"] == 2
+    assert cfw["debug_device_log_stage_line"].endswith("S:3")
+    assert is_device_log_final_payload(b"\xffS:5")
+    assert not is_device_log_final_payload(b"\x02S:5")
 
     prior = {
         "battery": 80,
