@@ -72,6 +72,8 @@ HA’s on-screen system log buffer is tiny — use the file logger / download lo
 custom_components/ycbt_ring/
 ```
 
+**Releases:** on every push to `main`, after Validate (`hassfest` + `hacs`) is green, CI creates a GitHub release for `manifest.json` `version` (`vX.Y.Z`) if that tag does not already exist. Bump the manifest version in the same PR as the change you want Marketplace to pick up.
+
 Protocol self-check:
 
 ```bash
