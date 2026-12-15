@@ -14,6 +14,8 @@ from .ycbt_protocol import (
     CMD_CHAR,
     COMMAND_TIMEOUT,
     DATA_CHAR,
+    DEVICE_LOG,
+    DEVICE_LOG_WAIT_S,
     END_SUB,
     HISTORY_GROUP,
     HISTORY_TYPES,
@@ -27,7 +29,10 @@ from .ycbt_protocol import (
     daily_steps,
     decode_frame,
     decode_history,
+    extract_device_log_lines,
     frame,
+    is_device_log_final_payload,
+    sleep_stage_from_device_log,
     sleep_state_from_sessions,
     valid_bp,
     valid_hr,
@@ -289,6 +294,48 @@ async def collect_metrics(
                 all_totals=all_totals, sport_buckets=sport_buckets, now=datetime.now(ZONE)
             )
             _LOGGER.info("steps=%s", state["steps"])
+
+        # Optional mid-sleep stage via GetDeviceLog (CFW S:2..S:6). Non-fatal; stock stays unknown.
+        try:
+            gdl_payloads: list[bytes] = []
+            await safe_write(frame(DEVICE_LOG))
+            deadline = time.monotonic() + DEVICE_LOG_WAIT_S
+            while time.monotonic() < deadline:
+                try:
+                    raw = await asyncio.wait_for(
+                        replies.get(),
+                        timeout=min(0.5, max(0.1, deadline - time.monotonic())),
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                decoded = decode_frame(raw)
+                if decoded is None:
+                    continue
+                ftype, body = decoded
+                if ftype != DEVICE_LOG:
+                    continue
+                gdl_payloads.append(body)
+                if is_device_log_final_payload(body):
+                    break
+            lines = extract_device_log_lines(gdl_payloads)
+            stage = sleep_stage_from_device_log(lines)
+            state.update(stage)
+            state["debug_device_log_ok"] = True
+            state["debug_device_log_line_count"] = len(lines)
+            _LOGGER.info(
+                "device_log frames=%s lines=%s stage=%s code=%s s_count=%s",
+                len(gdl_payloads),
+                len(lines),
+                stage.get("sleep_stage"),
+                stage.get("sleep_stage_code"),
+                stage.get("debug_device_log_s_count"),
+            )
+            if stage.get("debug_device_log_stage_line"):
+                _LOGGER.info(
+                    "device_log stage_line=%s", stage["debug_device_log_stage_line"]
+                )
+        except Exception as err:
+            _LOGGER.warning("device_log pull failed (non-fatal): %s", err)
 
         if not quick:
             for kind in LIVE_FOR_SENSORS:

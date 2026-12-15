@@ -26,6 +26,8 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Steps | history ALL |
 | Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
+| Sleep stage / stage code | optional mid-sleep stage from GetDeviceLog `0x0208` when firmware emits `S:2`…`S:6` (custom FW); **stock stays unknown** — not required |
+| Debug device log * | last GetDeviceLog pull ok + line count (diagnostic) |
 | Debug sleep * | in-progress / experimental SLEEP fields (`end <= start`) + history byte counts |
 | Debug sync ok / last error | last poll outcome; metrics keep last-good values when a connect/sync fails |
 | Debug awaiting finalize | true overnight/post-wake while completed sleep is still the prior night |
@@ -48,7 +50,7 @@ Configure under **Settings → Devices & services → YCBT Ring → Configure**:
 
 The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak. The **last 60 minutes before bedtime end** densify to **5 minutes**; for **90 minutes after bedtime end** (and after a long RF gap / RF-fail recovery) it densifies to **2 minutes** so a newly finalized night is picked up sooner. Stale GATT service caches that raise characteristic-not-found are cleared once and retried. Before each connect it INFO-logs ranked scanner candidates (`source:rssi`) and skips the connect when the best known RSSI is below **−90 dBm** (avoids 20s timeout storms). Each poll ends with one structured `sync_outcome` INFO line; a new completed night also emits `new_completed_sleep`. Setup also logs effective Configure options (`options_persisted=true` once saved via the UI). Use the **Sync now** button (or `ycbt_ring.sync_now`) for a manual poll.
 
-**TK5-class firmware does not expose in-progress sleep over `0x0504`.** Mid-sleep syncs that succeed still show the prior completed night; the new night appears after finalize/wake. Denser night/pre-wake/post-wake polling is for RF reliability and that catch — not live open-sleep rows.
+**TK5-class stock firmware does not expose in-progress sleep over `0x0504`.** Mid-sleep syncs that succeed still show the prior completed night; the new night appears after finalize/wake. Denser night/pre-wake/post-wake polling is for RF reliability and that catch — not live open-sleep rows. Optional **Sleep stage** comes from GetDeviceLog `0x0208` only when the ring’s USERLOG contains `S:2`…`S:6` (custom firmware); stock installs leave that sensor unknown and otherwise behave the same.
 
 **Marketplace update:** after a new GitHub release, Marketplace → refresh/install the repo (or WS `marketplace/repository/install`), then **full Home Assistant restart** so the new Python loads. Entry reload alone is not enough.
 
