@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -69,6 +72,8 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._quick_first = True
         self._rf_fail_streak = 0
         self._burst_remaining = 0
+        self._ota_active = False
+        self._ble_lock = asyncio.Lock()
         minutes, night = resolve_scan_interval_minutes(
             dt_util.now(),
             day_minutes=self.day_minutes,
@@ -344,7 +349,36 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.address,
         )
 
+    @property
+    def ota_active(self) -> bool:
+        """True while an AE00 OTA flash owns the ring BLE link."""
+        return self._ota_active
+
+    @asynccontextmanager
+    async def async_ota_session(self) -> AsyncIterator[None]:
+        """Pause scheduled BLE polls and wait for any in-flight sync to finish."""
+        self._ota_active = True
+        try:
+            async with self._ble_lock:
+                yield
+        finally:
+            self._ota_active = False
+
     async def _async_update_data(self) -> dict[str, Any]:
+        if self._ota_active:
+            _LOGGER.info(
+                "skipping BLE poll for %s: OTA flash in progress", self.address
+            )
+            return dict(self.data or {})
+        async with self._ble_lock:
+            if self._ota_active:
+                _LOGGER.info(
+                    "skipping BLE poll for %s: OTA flash in progress", self.address
+                )
+                return dict(self.data or {})
+            return await self._async_poll_locked()
+
+    async def _async_poll_locked(self) -> dict[str, Any]:
         quick = self._quick_first
         ble_rssi: int | None = None
         ble_source: str | None = None

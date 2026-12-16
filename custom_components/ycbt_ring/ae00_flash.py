@@ -68,6 +68,8 @@ async def async_flash_ufw(
         except OtaError:
             return None
 
+    ota: AnytoneBtOta | None = None
+
     async def _connect(address_or_device: Any) -> Any:
         if hasattr(address_or_device, "address"):
             ble_device = address_or_device
@@ -81,6 +83,7 @@ async def async_flash_ufw(
             BleakClientWithServiceCache,
             ble_device,
             name,
+            disconnected_callback=lambda c: ota.on_disconnect(c) if ota is not None else None,
             max_attempts=4,
             ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
                 hass, addr, connectable=True

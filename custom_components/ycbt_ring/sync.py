@@ -15,6 +15,8 @@ from .ycbt_protocol import (
     COMMAND_TIMEOUT,
     DATA_CHAR,
     DEVICE_LOG,
+    DEVICE_LOG_IDLE_S,
+    DEVICE_LOG_MAX_S,
     DEVICE_LOG_WAIT_S,
     END_SUB,
     HISTORY_GROUP,
@@ -72,6 +74,39 @@ def _apply_history_vitals(state: dict[str, Any], name: str, decoded: dict[str, A
             state["heart_rate"] = last["hr"]
     elif name == "BODY" and "hrv" in last:
         state["hrv"] = last["hrv"]
+
+
+async def _collect_device_log(
+    replies: asyncio.Queue[bytes],
+    *,
+    first_wait_s: float = DEVICE_LOG_WAIT_S,
+    idle_wait_s: float = DEVICE_LOG_IDLE_S,
+    max_wait_s: float = DEVICE_LOG_MAX_S,
+) -> list[bytes]:
+    """Read 0x0208 USERLOG frames until 0xFF final marker, idle gap, or hard cap."""
+    payloads: list[bytes] = []
+    now = time.monotonic()
+    hard_deadline = now + max_wait_s
+    idle_deadline = min(hard_deadline, now + first_wait_s)
+    while True:
+        remaining = min(idle_deadline, hard_deadline) - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            raw = await asyncio.wait_for(replies.get(), timeout=min(0.5, remaining))
+        except asyncio.TimeoutError:
+            continue
+        decoded = decode_frame(raw)
+        if decoded is None:
+            continue
+        ftype, body = decoded
+        if ftype != DEVICE_LOG:
+            continue
+        payloads.append(body)
+        if is_device_log_final_payload(body):
+            break
+        idle_deadline = min(hard_deadline, time.monotonic() + idle_wait_s)
+    return payloads
 
 
 async def collect_metrics(
@@ -295,40 +330,30 @@ async def collect_metrics(
             )
             _LOGGER.info("steps=%s", state["steps"])
 
-        # Optional mid-sleep stage via GetDeviceLog (CFW S:2..S:6). Non-fatal; stock stays unknown.
+        # Optional mid-sleep stage via GetDeviceLog (CFW S:2..S:6 or live FSM). Non-fatal.
         try:
-            gdl_payloads: list[bytes] = []
             await safe_write(frame(DEVICE_LOG))
-            deadline = time.monotonic() + DEVICE_LOG_WAIT_S
-            while time.monotonic() < deadline:
-                try:
-                    raw = await asyncio.wait_for(
-                        replies.get(),
-                        timeout=min(0.5, max(0.1, deadline - time.monotonic())),
-                    )
-                except asyncio.TimeoutError:
-                    continue
-                decoded = decode_frame(raw)
-                if decoded is None:
-                    continue
-                ftype, body = decoded
-                if ftype != DEVICE_LOG:
-                    continue
-                gdl_payloads.append(body)
-                if is_device_log_final_payload(body):
-                    break
-            lines = extract_device_log_lines(gdl_payloads)
-            stage = sleep_stage_from_device_log(lines)
-            state.update(stage)
-            state["debug_device_log_ok"] = True
-            state["debug_device_log_line_count"] = len(lines)
+            gdl_payloads = await _collect_device_log(replies)
+            if gdl_payloads:
+                lines = extract_device_log_lines(gdl_payloads)
+                stage = sleep_stage_from_device_log(lines)
+                state.update(stage)
+                state["debug_device_log_ok"] = True
+                state["debug_device_log_line_count"] = len(lines)
+            else:
+                lines = []
+                stage = {}
+                state["debug_device_log_ok"] = False
+                state["debug_device_log_line_count"] = 0
             _LOGGER.info(
-                "device_log frames=%s lines=%s stage=%s code=%s s_count=%s",
+                "device_log frames=%s lines=%s stage=%s code=%s source=%s s_count=%s fsm_count=%s",
                 len(gdl_payloads),
                 len(lines),
                 stage.get("sleep_stage"),
                 stage.get("sleep_stage_code"),
+                stage.get("debug_device_log_stage_source"),
                 stage.get("debug_device_log_s_count"),
+                stage.get("debug_device_log_fsm_count"),
             )
             if stage.get("debug_device_log_stage_line"):
                 _LOGGER.info(

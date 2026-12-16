@@ -250,10 +250,14 @@ class YcbtRingSensor(CoordinatorEntity[YcbtRingCoordinator], SensorEntity):
             attrs: dict[str, Any] = {}
             if data.get("sleep_stage_code") is not None:
                 attrs["code"] = data.get("sleep_stage_code")
+            if data.get("debug_device_log_stage_source"):
+                attrs["source"] = data.get("debug_device_log_stage_source")
             if data.get("debug_device_log_stage_line"):
                 attrs["device_log_line"] = data.get("debug_device_log_stage_line")
             if data.get("debug_device_log_s_count") is not None:
                 attrs["s_count"] = data.get("debug_device_log_s_count")
+            if data.get("debug_device_log_fsm_count") is not None:
+                attrs["fsm_count"] = data.get("debug_device_log_fsm_count")
             self._attr_extra_state_attributes = attrs
         elif key == "debug_sleep_in_progress":
             self._attr_extra_state_attributes = data.get("debug_sleep_extra") or {}

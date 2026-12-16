@@ -38,11 +38,17 @@ MEASURE_TYPES = {"HEART_RATE": 0, "BLOOD_PRESSURE": 1, "SPO2": 2, "HRV": 10, "ST
 LIVE_FRAMES = {"HEART_RATE": 0x0601, "SPO2": 0x0602, "BLOOD_PRESSURE": 0x0603, "HRV": 0x0603, "STRESS": 0x0610}
 MEASURE_TYPICAL_S = {"HEART_RATE": 30, "SPO2": 45, "HRV": 75, "STRESS": 60, "BLOOD_PRESSURE": 50}
 MEASURE_GRACE_S = 30  # YcbtDriver.kt measureGrace
-DEVICE_LOG = 0x0208  # GetDeviceLog — FatFS USERLOG journal (stock FSM + optional CFW S:N)
-DEVICE_LOG_WAIT_S = 6.0
-# Intentional CFW mirrors live stage byte (2..6) as USERLOG "S:%u"; stock has no S: lines.
+DEVICE_LOG = 0x0208  # GetDeviceLog — FatFS USERLOG journal (live FSM + optional CFW S:N)
+DEVICE_LOG_WAIT_S = 6.0   # initial wait for first 0x0208 frame
+DEVICE_LOG_IDLE_S = 3.0   # idle timeout once frames are streaming
+DEVICE_LOG_MAX_S = 30.0   # hard cap; full 128-line weak-BLE journals take ~10-17s
+# Live stage enum (2..6): shared by CFW USERLOG "S:%u" and stock FSM transitions.
 SLEEP_STAGE_NAMES = {2: "light", 3: "deep", 4: "rem", 5: "awake", 6: "end"}
 _CFW_STAGE_RE = re.compile(r"(?:^|[^A-Za-z0-9])S:([2-6])(?:[^0-9]|$)")
+_FSM_STAGE_CODES = {"LIGHT": 2, "DEEP": 3, "REM": 4, "WAKE": 5, "AWAKE": 5, "END": 6}
+_FSM_STAGE_RE = re.compile(
+    r"\b(?:START|LIGHT|DEEP|REM|AWAKE|END|ASLEEP)\s*->\s*(LIGHT|DEEP|REM|AWAKE|WAKE|END)\b"
+)
 
 
 def crc16(data: bytes, seed: int = 0xFFFF) -> int:
@@ -100,31 +106,46 @@ def is_device_log_final_payload(payload: bytes) -> bool:
 
 
 def sleep_stage_from_device_log(lines: list[str] | str) -> dict[str, Any]:
-    """Parse optional CFW USERLOG S:2..S:6. Stock journals without S: stay unknown."""
+    """Parse latest live sleep stage from USERLOG (CFW S:2..S:6 or stock FSM)."""
     if isinstance(lines, str):
         line_list = [ln.strip() for ln in lines.splitlines() if ln.strip()]
     else:
         line_list = list(lines)
-    blob = "\n".join(line_list)
-    matches = list(_CFW_STAGE_RE.finditer(blob))
-    if not matches:
-        return {
-            "sleep_stage": None,
-            "sleep_stage_code": None,
-            "debug_device_log_stage_line": None,
-            "debug_device_log_s_count": 0,
-        }
-    code = int(matches[-1].group(1))
-    last_line = None
-    for ln in reversed(line_list):
-        if _CFW_STAGE_RE.search(ln):
+
+    last_code: int | None = None
+    last_line: str | None = None
+    last_source: str | None = None
+    s_count = 0
+    fsm_count = 0
+
+    for ln in line_list:
+        if "Reset source:" in ln:
+            # Reboot clears live RAM FSM state; do not carry pre-reset stages forward.
+            last_code = None
+            last_line = None
+            last_source = None
+            continue
+        m_cfw = _CFW_STAGE_RE.search(ln)
+        if m_cfw:
+            s_count += 1
+            last_code = int(m_cfw.group(1))
             last_line = ln
-            break
+            last_source = "cfw"
+            continue
+        m_fsm = _FSM_STAGE_RE.search(ln)
+        if m_fsm:
+            fsm_count += 1
+            last_code = _FSM_STAGE_CODES[m_fsm.group(1)]
+            last_line = ln
+            last_source = "fsm"
+
     return {
-        "sleep_stage": SLEEP_STAGE_NAMES[code],
-        "sleep_stage_code": code,
+        "sleep_stage": SLEEP_STAGE_NAMES[last_code] if last_code is not None else None,
+        "sleep_stage_code": last_code,
         "debug_device_log_stage_line": last_line,
-        "debug_device_log_s_count": len(matches),
+        "debug_device_log_stage_source": last_source,
+        "debug_device_log_s_count": s_count,
+        "debug_device_log_fsm_count": fsm_count,
     }
 
 

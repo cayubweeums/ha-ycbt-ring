@@ -575,12 +575,13 @@ class YcbtRingFirmwareUpdate(
             self._set_phase("flash", min(pct, 95))
 
         try:
-            result = await async_flash_ufw(
-                self.hass,
-                address=self.coordinator.address,
-                ufw_path=ufw_path,
-                progress_cb=_progress,
-            )
+            async with self.coordinator.async_ota_session():
+                result = await async_flash_ufw(
+                    self.hass,
+                    address=self.coordinator.address,
+                    ufw_path=ufw_path,
+                    progress_cb=_progress,
+                )
         except AuthUnavailableError as err:
             self._error_code = err.code
             raise HomeAssistantError(str(err)) from err
