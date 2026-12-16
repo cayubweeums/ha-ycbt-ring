@@ -27,17 +27,23 @@
     "step": {
       "init": {
         "title": "YCBT Ring options",
-        "description": "Day poll saves battery; night poll is faster inside the bedtime window (HH:MM, local time, may cross midnight).",
+        "description": "Day poll saves battery; night poll is faster inside the bedtime window (HH:MM, local time, may cross midnight). Firmware source stock_cdn uses SmartHealth; custom_repo follows docs/FIRMWARE-CHANNEL.md (owner/name or firmware.json URL).",
         "data": {
           "scan_interval": "Day poll interval (minutes)",
           "night_scan_interval": "Night poll interval (minutes)",
           "bedtime_start": "Bedtime start (HH:MM)",
-          "bedtime_end": "Bedtime end (HH:MM)"
+          "bedtime_end": "Bedtime end (HH:MM)",
+          "firmware_source": "Firmware source (stock_cdn or custom_repo)",
+          "firmware_repo": "Custom firmware repo (owner/name or firmware.json URL)",
+          "firmware_channel": "Custom firmware channel (e.g. stable)",
+          "firmware_branch": "Index branch when using owner/name"
         }
       }
     },
     "error": {
-      "invalid_time": "Bedtime times must be HH:MM (24-hour)"
+      "invalid_time": "Bedtime times must be HH:MM (24-hour)",
+      "repo_empty": "Custom firmware repo is required when source is custom_repo",
+      "repo_invalid": "Custom firmware repo must be owner/name or a github.com / firmware.json URL"
     }
   },
   "entity": {

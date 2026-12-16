@@ -1,7 +1,8 @@
-"""Firmware UpdateEntity — CDN check hourly; install gated until AE00 auth is in-tree."""
+"""Firmware UpdateEntity — stock CDN or custom firmware.json channel."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import zipfile
 from datetime import timedelta
@@ -25,7 +26,19 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from . import YcbtConfigEntry
-from .const import DOMAIN, FIRMWARE_CDN_CHECK_HOURS
+from .const import (
+    CONF_FIRMWARE_BRANCH,
+    CONF_FIRMWARE_CHANNEL,
+    CONF_FIRMWARE_REPO,
+    CONF_FIRMWARE_SOURCE,
+    DEFAULT_FIRMWARE_BRANCH,
+    DEFAULT_FIRMWARE_CHANNEL,
+    DEFAULT_FIRMWARE_SOURCE,
+    DOMAIN,
+    FIRMWARE_CDN_CHECK_HOURS,
+    FIRMWARE_SOURCE_CUSTOM_REPO,
+    FIRMWARE_SOURCE_STOCK_CDN,
+)
 from .coordinator import YcbtRingCoordinator
 from .firmware_cdn import (
     DEFAULT_FIRMWARE_MODEL,
@@ -36,6 +49,14 @@ from .firmware_cdn import (
     offer_summary,
     parse_firmware_plist,
     select_firmware_offer,
+)
+from .firmware_channel import (
+    ChannelOffer,
+    FirmwareChannelError,
+    channel_summary,
+    parse_firmware_channel,
+    resolve_channel_index_url,
+    select_channel_offer,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,13 +75,13 @@ async def async_setup_entry(
     entry: YcbtConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    async_add_entities([YcbtRingFirmwareUpdate(entry.runtime_data, FIRMWARE_UPDATE)])
+    async_add_entities([YcbtRingFirmwareUpdate(entry, FIRMWARE_UPDATE)])
 
 
 class YcbtRingFirmwareUpdate(
     CoordinatorEntity[YcbtRingCoordinator], UpdateEntity
 ):
-    """Compare installed YCBT firmware to the SmartHealth CDN offer."""
+    """Compare installed YCBT firmware to CDN or a custom firmware.json channel."""
 
     _attr_has_entity_name = True
     _attr_supported_features = (
@@ -71,10 +92,12 @@ class YcbtRingFirmwareUpdate(
 
     def __init__(
         self,
-        coordinator: YcbtRingCoordinator,
+        entry: YcbtConfigEntry,
         description: UpdateEntityDescription,
     ) -> None:
+        coordinator = entry.runtime_data
         super().__init__(coordinator)
+        self._entry = entry
         self.entity_description = description
         address = format_mac(coordinator.address)
         self._attr_unique_id = f"{address}_{description.key}"
@@ -85,12 +108,34 @@ class YcbtRingFirmwareUpdate(
             model="Smart Ring",
             connections={("bluetooth", address)},
         )
-        self._offer: FirmwareOffer | None = None
+        self._cdn_offer: FirmwareOffer | None = None
+        self._channel_offer: ChannelOffer | None = None
         self._plist: dict[str, str] | None = None
-        self._cdn_checked_at: str | None = None
-        self._cdn_error: str | None = None
+        self._channel_doc: dict[str, Any] | None = None
+        self._index_url: str | None = None
+        self._checked_at: str | None = None
+        self._check_error: str | None = None
+        self._error_code: str | None = None
+        self._install_phase: str | None = None
         self._install_progress: int | None = None
         self._installing = False
+
+    def _options(self) -> dict[str, Any]:
+        return dict(self._entry.options)
+
+    @property
+    def _firmware_source(self) -> str:
+        return str(
+            self._options().get(CONF_FIRMWARE_SOURCE, DEFAULT_FIRMWARE_SOURCE)
+            or DEFAULT_FIRMWARE_SOURCE
+        )
+
+    @property
+    def _firmware_channel(self) -> str:
+        return str(
+            self._options().get(CONF_FIRMWARE_CHANNEL, DEFAULT_FIRMWARE_CHANNEL)
+            or DEFAULT_FIRMWARE_CHANNEL
+        )
 
     @property
     def installed_version(self) -> str | None:
@@ -99,8 +144,12 @@ class YcbtRingFirmwareUpdate(
 
     @property
     def latest_version(self) -> str | None:
-        if self._offer is not None:
-            return self._offer.version
+        if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
+            if self._channel_offer is not None:
+                return self._channel_offer.version
+            return self.installed_version
+        if self._cdn_offer is not None:
+            return self._cdn_offer.version
         return self.installed_version
 
     @property
@@ -113,51 +162,103 @@ class YcbtRingFirmwareUpdate(
 
     @property
     def release_url(self) -> str | None:
-        return self._offer.url if self._offer else None
+        if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
+            return self._channel_offer.ufw_url if self._channel_offer else None
+        return self._cdn_offer.url if self._cdn_offer else None
 
     @property
     def title(self) -> str | None:
+        if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
+            return f"{DEFAULT_FIRMWARE_MODEL} custom firmware"
         return f"{DEFAULT_FIRMWARE_MODEL} firmware"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        source = self._firmware_source
+        base: dict[str, Any] = {
+            "firmware_source": source,
+            "firmware_model": DEFAULT_FIRMWARE_MODEL,
+            "cdn_checked_at": self._checked_at,
+            "cdn_error": self._check_error,
+            "firmware_error_code": self._error_code,
+            "firmware_install_phase": self._install_phase,
+        }
+        if source == FIRMWARE_SOURCE_CUSTOM_REPO:
+            summary = (
+                channel_summary(
+                    self._channel_doc or {"releases": []},
+                    channel=self._firmware_channel,
+                    installed=self.installed_version,
+                    index_url=self._index_url,
+                )
+                if self._channel_doc is not None
+                else {
+                    "firmware_source": FIRMWARE_SOURCE_CUSTOM_REPO,
+                    "firmware_channel": self._firmware_channel,
+                    "firmware_index_url": self._index_url,
+                }
+            )
+            return {**base, **summary}
         data = self._plist or {}
         summary = (
             offer_summary(data, self.coordinator.address, self.installed_version)
             if data
             else {}
         )
-        return {
-            **summary,
-            "cdn_checked_at": self._cdn_checked_at,
-            "cdn_error": self._cdn_error,
-            "firmware_model": DEFAULT_FIRMWARE_MODEL,
-        }
+        return {**base, **summary}
 
     async def async_release_notes(self) -> str | None:
         installed = self.installed_version or "unknown"
         latest = self.latest_version or "unknown"
         lines = [
             f"Installed (YCBT 0x0200): **{installed}**",
-            f"CDN offer for this MAC: **{latest}**",
+            f"Latest offer: **{latest}**",
+            f"Source: `{self._firmware_source}`",
         ]
-        if self._offer:
-            lines.append(f"Source: `{self._offer.source}`")
-            lines.append(f"Package: `{self._offer.url}`")
-        preview = mac_gated_preview(self._plist or {})
-        if preview and (self._offer is None or preview.version != self._offer.version):
-            allowlisted = (self.extra_state_attributes or {}).get("mac_allowlisted")
+        if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
+            lines.append(f"Channel: `{self._firmware_channel}`")
+            if self._index_url:
+                lines.append(f"Index: `{self._index_url}`")
+            if self._channel_offer:
+                lines.append(f"Package: `{self._channel_offer.ufw_url}`")
+                lines.append(f"SHA-256: `{self._channel_offer.ufw_sha256}`")
+                if self._channel_offer.notes:
+                    lines.append(self._channel_offer.notes)
+                if self._channel_offer.features:
+                    lines.append(
+                        "Features: "
+                        + ", ".join(f"`{f}`" for f in self._channel_offer.features)
+                    )
             lines.append(
-                f"MAC-gated CDN package **{preview.version}** exists"
-                f" (this MAC allowlisted={allowlisted})."
+                "Contract: see docs/FIRMWARE-CHANNEL.md in the integration repo."
             )
+        else:
+            lines[1] = f"CDN offer for this MAC: **{latest}**"
+            if self._cdn_offer:
+                lines.append(f"CDN source: `{self._cdn_offer.source}`")
+                lines.append(f"Package: `{self._cdn_offer.url}`")
+            preview = mac_gated_preview(self._plist or {})
+            if preview and (
+                self._cdn_offer is None or preview.version != self._cdn_offer.version
+            ):
+                allowlisted = (self.extra_state_attributes or {}).get("mac_allowlisted")
+                lines.append(
+                    f"MAC-gated CDN package **{preview.version}** exists"
+                    f" (this MAC allowlisted={allowlisted})."
+                )
         lines.append(
-            "Install downloads the stock CDN zip and starts AE00 RCSP flash. "
-            "Flash requires the native JieLi auth oracle; if that is not available "
-            "in this Home Assistant environment, install stops after download."
+            "Install downloads the package, verifies integrity when a SHA is "
+            "published, then starts AE00 RCSP flash. Flash requires the native "
+            "JieLi auth oracle; if that is not available in this Home Assistant "
+            "environment, install stops after a verified download."
+        )
+        min_batt = (
+            self._channel_offer.min_battery_pct
+            if self._channel_offer is not None
+            else MIN_FLASH_BATTERY_PCT
         )
         lines.append(
-            f"Preflight: battery ≥ {MIN_FLASH_BATTERY_PCT}%, ring near a Bluetooth "
+            f"Preflight: battery ≥ {min_batt}%, ring near a Bluetooth "
             "adapter/proxy, confirm the exact MAC before flashing."
         )
         return "\n\n".join(lines)
@@ -167,19 +268,30 @@ class YcbtRingFirmwareUpdate(
         self.async_on_remove(
             async_track_time_interval(
                 self.hass,
-                self._async_check_cdn,
+                self._async_check_firmware,
                 timedelta(hours=FIRMWARE_CDN_CHECK_HOURS),
             )
         )
-        await self._async_check_cdn(None)
+        await self._async_check_firmware(None)
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        # Keep device card sw_version aligned whenever sync lands a new reading.
         self.coordinator.async_sync_sw_version()
         super()._handle_coordinator_update()
 
-    async def _async_check_cdn(self, _now: Any) -> None:
+    def _set_phase(self, phase: str | None, progress: int | None = None) -> None:
+        self._install_phase = phase
+        if progress is not None:
+            self._install_progress = progress
+        self.async_write_ha_state()
+
+    async def _async_check_firmware(self, _now: Any) -> None:
+        if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
+            await self._async_check_custom_channel()
+        else:
+            await self._async_check_cdn()
+
+    async def _async_check_cdn(self) -> None:
         url = firmware_plist_url(DEFAULT_FIRMWARE_MODEL)
         session = async_get_clientsession(self.hass)
         try:
@@ -188,36 +300,118 @@ class YcbtRingFirmwareUpdate(
                 text = await resp.text()
             data = parse_firmware_plist(text)
             self._plist = data
-            self._offer = select_firmware_offer(data, self.coordinator.address)
-            self._cdn_error = None
-            self._cdn_checked_at = dt_util.utcnow().isoformat()
+            self._cdn_offer = select_firmware_offer(data, self.coordinator.address)
+            self._channel_offer = None
+            self._channel_doc = None
+            self._index_url = None
+            self._check_error = None
+            self._error_code = None
+            self._checked_at = dt_util.utcnow().isoformat()
             _LOGGER.info(
                 "firmware CDN check address=%s installed=%s offer=%s source=%s",
                 self.coordinator.address,
                 self.installed_version,
-                self._offer.version if self._offer else None,
-                self._offer.source if self._offer else None,
+                self._cdn_offer.version if self._cdn_offer else None,
+                self._cdn_offer.source if self._cdn_offer else None,
             )
         except Exception as err:
-            self._cdn_error = str(err)[:240]
+            self._check_error = str(err)[:240]
+            self._error_code = "cdn_check_failed"
             _LOGGER.warning(
                 "firmware CDN check failed for %s: %s",
                 self.coordinator.address,
-                self._cdn_error,
+                self._check_error,
+            )
+        self.async_write_ha_state()
+
+    async def _async_check_custom_channel(self) -> None:
+        opts = self._options()
+        repo = str(opts.get(CONF_FIRMWARE_REPO) or "").strip()
+        branch = str(
+            opts.get(CONF_FIRMWARE_BRANCH) or DEFAULT_FIRMWARE_BRANCH
+        ).strip() or DEFAULT_FIRMWARE_BRANCH
+        channel = self._firmware_channel
+        session = async_get_clientsession(self.hass)
+        try:
+            index_url = resolve_channel_index_url(repo, branch=branch)
+            self._index_url = index_url
+            async with session.get(index_url, timeout=ClientTimeout(total=30)) as resp:
+                resp.raise_for_status()
+                text = await resp.text()
+            data = parse_firmware_channel(text)
+            offer = select_channel_offer(
+                data, channel=channel, installed=self.installed_version
+            )
+            self._channel_doc = data
+            self._channel_offer = offer
+            self._cdn_offer = None
+            self._plist = None
+            self._check_error = None
+            self._error_code = None if offer else "channel_empty"
+            self._checked_at = dt_util.utcnow().isoformat()
+            _LOGGER.info(
+                "firmware channel check address=%s channel=%s installed=%s "
+                "offer=%s index=%s",
+                self.coordinator.address,
+                channel,
+                self.installed_version,
+                offer.version if offer else None,
+                index_url,
+            )
+        except FirmwareChannelError as err:
+            self._check_error = err.message[:240]
+            self._error_code = err.code
+            _LOGGER.warning(
+                "firmware channel check failed for %s: %s (%s)",
+                self.coordinator.address,
+                err.code,
+                self._check_error,
+            )
+        except Exception as err:
+            self._check_error = str(err)[:240]
+            self._error_code = "channel_check_failed"
+            _LOGGER.warning(
+                "firmware channel check failed for %s: %s",
+                self.coordinator.address,
+                self._check_error,
             )
         self.async_write_ha_state()
 
     async def async_install(
         self, version: str | None, backup: bool, **kwargs: Any
     ) -> None:
-        """Download CDN package; flash when AE00 auth is available."""
+        """Download package; verify; flash when AE00 auth is available."""
         del backup, kwargs  # HA API; unused
         if self._installing:
+            self._error_code = "flash_in_progress"
             raise HomeAssistantError("Firmware install already in progress")
 
-        await self._async_check_cdn(None)
-        offer = self._offer
+        self._installing = True
+        self._error_code = None
+        self._set_phase("check", 0)
+        try:
+            await self._async_check_firmware(None)
+            if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
+                await self._async_install_custom(version)
+            else:
+                await self._async_install_cdn(version)
+        except HomeAssistantError as err:
+            self._set_phase("error")
+            if not self._error_code:
+                self._error_code = "install_failed"
+            self._check_error = str(err)[:240]
+            raise
+        finally:
+            self._installing = False
+            if self._install_phase != "error":
+                self._install_phase = None
+            self._install_progress = None
+            self.async_write_ha_state()
+
+    async def _async_install_cdn(self, version: str | None) -> None:
+        offer = self._cdn_offer
         if offer is None:
+            self._error_code = "offer_missing"
             raise HomeAssistantError(
                 "No CDN firmware offer for this MAC (empty general url and not "
                 "on the MAC allowlist)."
@@ -226,31 +420,56 @@ class YcbtRingFirmwareUpdate(
         installed = self.installed_version
         target = version or offer.version
         if installed and not is_newer(target, installed) and target != offer.version:
+            self._error_code = "offer_missing"
             raise HomeAssistantError(
                 f"Refusing install: target {target} is not newer than {installed}"
             )
 
         battery = (self.coordinator.data or {}).get("battery")
         if battery is not None and int(battery) < MIN_FLASH_BATTERY_PCT:
+            self._error_code = "battery_low"
             raise HomeAssistantError(
                 f"Battery {battery}% is below the {MIN_FLASH_BATTERY_PCT}% flash "
                 "preflight — charge the ring (or leave it in the case) first."
             )
 
-        self._installing = True
-        self._install_progress = 0
-        self.async_write_ha_state()
-        try:
-            ufw_path = await self._async_download_ufw(offer)
-            self._install_progress = 10
-            self.async_write_ha_state()
-            await self._async_flash_ufw(ufw_path, offer)
-        finally:
-            self._installing = False
-            self._install_progress = None
-            self.async_write_ha_state()
+        self._set_phase("download", 5)
+        ufw_path = await self._async_download_cdn_ufw(offer)
+        self._set_phase("verify", 40)
+        await self._async_flash_ufw(ufw_path, label=f"stock {offer.version}")
 
-    async def _async_download_ufw(self, offer: FirmwareOffer) -> Path:
+    async def _async_install_custom(self, version: str | None) -> None:
+        offer = self._channel_offer
+        if offer is None:
+            self._error_code = self._error_code or "offer_missing"
+            raise HomeAssistantError(
+                "No custom firmware offer on the selected channel. "
+                "Check Configure → firmware repo / channel and firmware.json."
+            )
+
+        installed = self.installed_version
+        target = version or offer.version
+        if installed and not is_newer(target, installed) and target != offer.version:
+            self._error_code = "offer_missing"
+            raise HomeAssistantError(
+                f"Refusing install: target {target} is not newer than {installed}"
+            )
+
+        min_batt = offer.min_battery_pct or MIN_FLASH_BATTERY_PCT
+        battery = (self.coordinator.data or {}).get("battery")
+        if battery is not None and int(battery) < min_batt:
+            self._error_code = "battery_low"
+            raise HomeAssistantError(
+                f"Battery {battery}% is below the {min_batt}% flash "
+                "preflight — charge the ring (or leave it in the case) first."
+            )
+
+        self._set_phase("download", 5)
+        ufw_path = await self._async_download_channel_ufw(offer)
+        self._set_phase("verify", 50)
+        await self._async_flash_ufw(ufw_path, label=f"CFW {offer.version}")
+
+    async def _async_download_cdn_ufw(self, offer: FirmwareOffer) -> Path:
         """Download CDN zip and extract update.ufw into HA storage."""
         storage = Path(self.hass.config.path(".storage", DOMAIN, "firmware"))
         storage.mkdir(parents=True, exist_ok=True)
@@ -259,29 +478,85 @@ class YcbtRingFirmwareUpdate(
 
         session = async_get_clientsession(self.hass)
         _LOGGER.info("downloading firmware %s -> %s", offer.url, zip_path)
-        async with session.get(offer.url, timeout=ClientTimeout(total=120)) as resp:
-            resp.raise_for_status()
-            zip_path.write_bytes(await resp.read())
+        try:
+            async with session.get(offer.url, timeout=ClientTimeout(total=120)) as resp:
+                resp.raise_for_status()
+                zip_path.write_bytes(await resp.read())
+        except Exception as err:
+            self._error_code = "download_failed"
+            raise HomeAssistantError(f"CDN download failed: {err}") from err
 
-        with zipfile.ZipFile(zip_path) as zf:
-            names = [n for n in zf.namelist() if n.lower().endswith(".ufw")]
-            if not names:
-                raise HomeAssistantError(
-                    f"CDN zip has no .ufw member: {zip_path.name}"
-                )
-            with zf.open(names[0]) as src, ufw_path.open("wb") as dst:
-                dst.write(src.read())
+        self._set_phase("download", 25)
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                names = [n for n in zf.namelist() if n.lower().endswith(".ufw")]
+                if not names:
+                    self._error_code = "download_failed"
+                    raise HomeAssistantError(
+                        f"CDN zip has no .ufw member: {zip_path.name}"
+                    )
+                with zf.open(names[0]) as src, ufw_path.open("wb") as dst:
+                    dst.write(src.read())
+        except HomeAssistantError:
+            raise
+        except Exception as err:
+            self._error_code = "download_failed"
+            raise HomeAssistantError(f"CDN zip extract failed: {err}") from err
         _LOGGER.info("extracted %s (%s bytes)", ufw_path, ufw_path.stat().st_size)
         return ufw_path
 
-    async def _async_flash_ufw(self, ufw_path: Path, offer: FirmwareOffer) -> None:
+    async def _async_download_channel_ufw(self, offer: ChannelOffer) -> Path:
+        """Download a channel .ufw and verify sha256 (+ optional size)."""
+        storage = Path(self.hass.config.path(".storage", DOMAIN, "firmware"))
+        storage.mkdir(parents=True, exist_ok=True)
+        safe_ver = offer.version.replace("/", "_")
+        ufw_path = storage / f"{DEFAULT_FIRMWARE_MODEL}-cfw-{safe_ver}.ufw"
+
+        session = async_get_clientsession(self.hass)
+        _LOGGER.info(
+            "downloading CFW %s -> %s (expect sha256=%s)",
+            offer.ufw_url,
+            ufw_path,
+            offer.ufw_sha256,
+        )
+        try:
+            async with session.get(
+                offer.ufw_url, timeout=ClientTimeout(total=180)
+            ) as resp:
+                resp.raise_for_status()
+                payload = await resp.read()
+        except Exception as err:
+            self._error_code = "download_failed"
+            raise HomeAssistantError(f"CFW download failed: {err}") from err
+
+        self._set_phase("download", 35)
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest.lower() != offer.ufw_sha256.lower():
+            self._error_code = "sha256_mismatch"
+            raise HomeAssistantError(
+                f"CFW SHA-256 mismatch: got {digest}, expected {offer.ufw_sha256}"
+            )
+        if offer.size is not None and len(payload) != int(offer.size):
+            self._error_code = "size_mismatch"
+            raise HomeAssistantError(
+                f"CFW size mismatch: got {len(payload)} bytes, expected {offer.size}"
+            )
+        ufw_path.write_bytes(payload)
+        _LOGGER.info(
+            "verified CFW %s (%s bytes, sha256 ok)", ufw_path, len(payload)
+        )
+        return ufw_path
+
+    async def _async_flash_ufw(self, ufw_path: Path, *, label: str) -> None:
         """AE00 RCSP flash — requires native auth oracle (not yet bundled)."""
-        # shortcut: flash path needs portable function_E1test; download is real,
+        # shortcut: flash path needs portable function_E1test; download+verify are real,
         # when to upgrade: ship native/shim auth + dual-pass OTA client in-tree
+        self._set_phase("flash", 90)
+        self._error_code = "ae00_auth_unavailable"
         raise HomeAssistantError(
-            f"Downloaded stock {offer.version} to {ufw_path}, but in-HA AE00 "
-            "flash is not enabled yet (JieLi RCSP mutual auth needs the native "
-            "oracle, which is not portable into this integration build). Use the "
-            "host flasher with --i-confirm-flash and this exact MAC, or wait for "
-            "the follow-up that bundles OTA."
+            f"Downloaded {label} to {ufw_path}, but in-HA AE00 flash is not "
+            "enabled yet (JieLi RCSP mutual auth needs the native oracle, which "
+            "is not portable into this integration build). Use the host flasher "
+            "with --i-confirm-flash and this exact MAC, or wait for the follow-up "
+            "that bundles OTA. Error code: ae00_auth_unavailable."
         )

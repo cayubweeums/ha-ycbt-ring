@@ -34,6 +34,15 @@ CONF_SCAN_INTERVAL = "scan_interval"
 CONF_NIGHT_SCAN_INTERVAL = "night_scan_interval"
 CONF_BEDTIME_START = "bedtime_start"
 CONF_BEDTIME_END = "bedtime_end"
+CONF_FIRMWARE_SOURCE = "firmware_source"
+CONF_FIRMWARE_REPO = "firmware_repo"
+CONF_FIRMWARE_CHANNEL = "firmware_channel"
+CONF_FIRMWARE_BRANCH = "firmware_branch"
+FIRMWARE_SOURCE_STOCK_CDN = "stock_cdn"
+FIRMWARE_SOURCE_CUSTOM_REPO = "custom_repo"
+DEFAULT_FIRMWARE_SOURCE = FIRMWARE_SOURCE_STOCK_CDN
+DEFAULT_FIRMWARE_CHANNEL = "stable"
+DEFAULT_FIRMWARE_BRANCH = "main"
 
 # Completed sleep from 0x0504; debug_* captures in-progress experiment fields.
 SENSOR_KEYS = (

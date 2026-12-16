@@ -24,7 +24,7 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | --- | --- |
 | Battery | deviceInfo |
 | Firmware (sensor) | deviceInfo `0x0200` — live installed version; also writes device-registry `sw_version` on each successful sync |
-| Firmware (update) | hourly SmartHealth CDN plist check (`TK5.plist`) vs installed; Install downloads stock zip (AE00 flash gated until native auth is in-tree) |
+| Firmware (update) | hourly check vs installed: default SmartHealth CDN (`TK5.plist`), or optional **custom firmware repo** (`firmware.json` channel — see [docs/FIRMWARE-CHANNEL.md](docs/FIRMWARE-CHANNEL.md)); Install downloads + verifies (SHA on custom); AE00 flash gated until native auth is in-tree (`ae00_auth_unavailable`) |
 | Steps | history ALL |
 | Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
@@ -49,6 +49,11 @@ Configure under **Settings → Devices & services → YCBT Ring → Configure**:
 | Day poll interval | 30 min | Battery-friendly daytime sync |
 | Night poll interval | 10 min | Faster sync inside the bedtime window |
 | Bedtime start / end | 22:00 / 07:00 | Local HH:MM window (may cross midnight) |
+| Firmware source | `stock_cdn` | Or `custom_repo` to follow a first/third-party CFW index |
+| Custom firmware repo | (empty) | `owner/name`, GitHub URL, or full `https://…/firmware.json` |
+| Firmware channel / branch | `stable` / `main` | Channel filter + raw index branch when using `owner/name` |
+
+Custom channel shape, progress phases, and `firmware_error_code` values: [docs/FIRMWARE-CHANNEL.md](docs/FIRMWARE-CHANNEL.md). Stock installs leave source at `stock_cdn` — CFW is never required for sync.
 
 The coordinator shortens the wait near a window boundary so night mode starts promptly. After a BLE miss/connect/sync failure it temporarily polls every **2 minutes** for up to **5** failed attempts, then returns to the day/night interval until a success clears the streak. The **last 60 minutes before bedtime end** densify to **5 minutes**; for **90 minutes after bedtime end** (and after a long RF gap / RF-fail recovery) it densifies to **2 minutes** so a newly finalized night is picked up sooner. Stale GATT service caches that raise characteristic-not-found are cleared once and retried. Before each connect it INFO-logs ranked scanner candidates (`source:rssi`) and skips the connect when the best known RSSI is below **−90 dBm** (avoids 20s timeout storms). Each poll ends with one structured `sync_outcome` INFO line; a new completed night also emits `new_completed_sleep`. Setup also logs effective Configure options (`options_persisted=true` once saved via the UI). Use the **Sync now** button (or `ycbt_ring.sync_now`) for a manual poll.
 
@@ -79,4 +84,5 @@ Protocol self-check:
 ```bash
 python -c "from custom_components.ycbt_ring.ycbt_protocol import self_test; self_test(); print('ok')"
 python tests/test_firmware_cdn.py
+python tests/test_firmware_channel.py
 ```
