@@ -1,3 +1,9 @@
+## [0.2.1](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.2.0...v0.2.1) (2026-12-16)
+
+### Bug Fixes
+
+* **sync,ota:** stream full GetDeviceLog, parse live sleep FSM, and harden AE00 flash ([#15](https://github.com/cayubweeums/ha-ycbt-ring/issues/15)) ([d4ffc82](https://github.com/cayubweeums/ha-ycbt-ring/commit/d4ffc82df5bea6f08a86925a0fd7c3846b2d3c07))
+
 ## [0.2.0](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.1.16...v0.2.0) (2026-12-16)
 
 ### Features
