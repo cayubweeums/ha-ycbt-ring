@@ -141,6 +141,7 @@ class AnytoneBtOta:
     async def connect(self, address_or_device) -> None:
         self._loop = asyncio.get_running_loop()
         self._write_lock = asyncio.Lock()
+        self.client = None
         self._address = getattr(address_or_device, "address", address_or_device)
         if self._connect_fn is not None:
             self.client = await self._connect_fn(address_or_device)
@@ -216,10 +217,22 @@ class AnytoneBtOta:
 
         asyncio.ensure_future(_run())
 
-    def _on_disconnect(self, _client: BleakClient) -> None:
+    def on_disconnect(self, client: Any = None) -> None:
+        # Ignore late callbacks from a prior pass's client after reconnect.
+        if client is not None and self.client is not None and client is not self.client:
+            return
         self._log("BLE disconnected")
         if self._transfer_done and not self._transfer_done.done():
             self._fail_transfer(OtaError("BLE disconnected during transfer"))
+        if self._auth_future and not self._auth_future.done():
+            self._auth_future.set_exception(OtaError("BLE disconnected during auth"))
+        for sn, fut in list(self._pending.items()):
+            self._pending.pop(sn, None)
+            if not fut.done():
+                fut.set_exception(OtaError("BLE disconnected"))
+
+    def _on_disconnect(self, client: Any = None) -> None:
+        self.on_disconnect(client)
 
     def _next_sn(self) -> int:
         self._sn = (self._sn % 255) + 1
