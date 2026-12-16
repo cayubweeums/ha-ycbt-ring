@@ -1,3 +1,9 @@
+## [0.2.0](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.1.16...v0.2.0) (2026-12-16)
+
+### Features
+
+* in-HA AE00 dual-pass flash via pure-Python E1 / BYO .so ([#13](https://github.com/cayubweeums/ha-ycbt-ring/issues/13)) ([5f1420b](https://github.com/cayubweeums/ha-ycbt-ring/commit/5f1420bc14897cd0c6349c63f9ef21f0a40f87d3))
+
 ## [0.1.16](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.1.15...v0.1.16) (2026-12-16)
 
 ### Bug Fixes
