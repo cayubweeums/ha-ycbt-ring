@@ -1,3 +1,9 @@
+## [0.1.16](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.1.15...v0.1.16) (2026-12-16)
+
+### Bug Fixes
+
+* **ci:** use SEMANTIC_RELEASE_TOKEN so release can push past protection ([#14](https://github.com/cayubweeums/ha-ycbt-ring/issues/14)) ([da25022](https://github.com/cayubweeums/ha-ycbt-ring/commit/da250227a5a842362ba76df434287a8c18855975))
+
 # Changelog
 
 All notable changes to this project will be documented in this file.
