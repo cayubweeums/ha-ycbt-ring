@@ -392,12 +392,15 @@ class YcbtRingFirmwareUpdate(
         self._installing = True
         self._error_code = None
         self._set_phase("check", 0)
+        flashed = False
         try:
-            await self._async_check_firmware(None)
-            if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
-                await self._async_install_custom(version)
-            else:
-                await self._async_install_cdn(version)
+            async with self.coordinator.async_ota_session():
+                await self._async_check_firmware(None)
+                if self._firmware_source == FIRMWARE_SOURCE_CUSTOM_REPO:
+                    await self._async_install_custom(version)
+                else:
+                    await self._async_install_cdn(version)
+                flashed = True
         except HomeAssistantError as err:
             self._set_phase("error")
             if not self._error_code:
@@ -410,6 +413,13 @@ class YcbtRingFirmwareUpdate(
                 self._install_phase = None
             self._install_progress = None
             self.async_write_ha_state()
+
+        if flashed:
+            # Refresh installed version from the ring when it returns to app mode.
+            try:
+                await self.coordinator.async_request_refresh()
+            except Exception:  # noqa: BLE001 — flash already succeeded
+                _LOGGER.debug("post-flash coordinator refresh failed", exc_info=True)
 
     async def _async_install_cdn(self, version: str | None) -> None:
         offer = self._cdn_offer
@@ -575,13 +585,21 @@ class YcbtRingFirmwareUpdate(
             self._set_phase("flash", min(pct, 95))
 
         try:
-            async with self.coordinator.async_ota_session():
+            if self.coordinator.ota_active:
                 result = await async_flash_ufw(
                     self.hass,
                     address=self.coordinator.address,
                     ufw_path=ufw_path,
                     progress_cb=_progress,
                 )
+            else:
+                async with self.coordinator.async_ota_session():
+                    result = await async_flash_ufw(
+                        self.hass,
+                        address=self.coordinator.address,
+                        ufw_path=ufw_path,
+                        progress_cb=_progress,
+                    )
         except AuthUnavailableError as err:
             self._error_code = err.code
             raise HomeAssistantError(str(err)) from err
@@ -606,8 +624,3 @@ class YcbtRingFirmwareUpdate(
             result,
             self.coordinator.address,
         )
-        # Refresh installed version from the ring when it returns to app mode.
-        try:
-            await self.coordinator.async_request_refresh()
-        except Exception:  # noqa: BLE001 — flash already succeeded
-            _LOGGER.debug("post-flash coordinator refresh failed", exc_info=True)
