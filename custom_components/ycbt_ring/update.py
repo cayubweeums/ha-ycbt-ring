@@ -50,6 +50,9 @@ from .firmware_cdn import (
     parse_firmware_plist,
     select_firmware_offer,
 )
+from .ae00_auth import AuthUnavailableError
+from .ae00_flash import async_flash_ufw
+from .ae00_ota import OtaError
 from .firmware_channel import (
     ChannelOffer,
     FirmwareChannelError,
@@ -548,15 +551,62 @@ class YcbtRingFirmwareUpdate(
         return ufw_path
 
     async def _async_flash_ufw(self, ufw_path: Path, *, label: str) -> None:
-        """AE00 RCSP flash — requires native auth oracle (not yet bundled)."""
-        # shortcut: flash path needs portable function_E1test; download+verify are real,
-        # when to upgrade: ship native/shim auth + dual-pass OTA client in-tree
-        self._set_phase("flash", 90)
-        self._error_code = "ae00_auth_unavailable"
-        raise HomeAssistantError(
-            f"Downloaded {label} to {ufw_path}, but in-HA AE00 flash is not "
-            "enabled yet (JieLi RCSP mutual auth needs the native oracle, which "
-            "is not portable into this integration build). Use the host flasher "
-            "with --i-confirm-flash and this exact MAC, or wait for the follow-up "
-            "that bundles OTA. Error code: ae00_auth_unavailable."
+        """AE00 RCSP dual-pass flash (pure-Python E1 or BYO libjl_ota_auth.so)."""
+        if not ufw_path.is_file() or ufw_path.stat().st_size < 64:
+            self._error_code = "download_failed"
+            raise HomeAssistantError(
+                f"Refusing flash: verified UFW missing or too small at {ufw_path}"
+            )
+
+        self._set_phase("flash", 55)
+        _LOGGER.info(
+            "ae00 flash start label=%s path=%s bytes=%s address=%s",
+            label,
+            ufw_path,
+            ufw_path.stat().st_size,
+            self.coordinator.address,
         )
+
+        def _progress(sent: int, total: int) -> None:
+            if total <= 0:
+                return
+            # Map transfer into 55–95% of the UpdateEntity progress bar.
+            pct = 55 + int(40 * min(sent, total) / total)
+            self._set_phase("flash", min(pct, 95))
+
+        try:
+            result = await async_flash_ufw(
+                self.hass,
+                address=self.coordinator.address,
+                ufw_path=ufw_path,
+                progress_cb=_progress,
+            )
+        except AuthUnavailableError as err:
+            self._error_code = err.code
+            raise HomeAssistantError(str(err)) from err
+        except OtaError as err:
+            self._error_code = "flash_failed"
+            raise HomeAssistantError(
+                f"AE00 flash failed for {label}: {err}. Error code: flash_failed."
+            ) from err
+        except HomeAssistantError:
+            raise
+        except Exception as err:
+            self._error_code = "flash_failed"
+            raise HomeAssistantError(
+                f"AE00 flash failed for {label}: {err}. Error code: flash_failed."
+            ) from err
+
+        self._set_phase("done", 100)
+        self._error_code = None
+        _LOGGER.info(
+            "ae00 flash done label=%s result=%s address=%s",
+            label,
+            result,
+            self.coordinator.address,
+        )
+        # Refresh installed version from the ring when it returns to app mode.
+        try:
+            await self.coordinator.async_request_refresh()
+        except Exception:  # noqa: BLE001 — flash already succeeded
+            _LOGGER.debug("post-flash coordinator refresh failed", exc_info=True)

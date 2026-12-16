@@ -4,3 +4,13 @@ Copyright 2026 cayubweeums
 This product includes software derived from orbit-health (ring-ycbt),
 Copyright Kno2gether Labs LTD, licensed under the Apache License, Version 2.0.
 https://github.com/Kno2gether-Labs-LTD/orbit-health
+
+This product includes RCSP OTA framing adapted from AesApp bt_ota
+(ae00_rcsp.py / ae00_ota.py), Copyright (c) 2026 AesApp Inc.,
+licensed under the BSD 3-Clause License.
+https://github.com/aesapp/aes-bt-ota
+
+Vendor JieLi libjl_ota_auth.so is NOT redistributed. Optional BYO path:
+  <HA config>/ycbt_ring/libjl_ota_auth.so
+or env YCBT_JL_OTA_AUTH_SO. Pure-Python jl_auth is preferred when its
+offline vector matches e5807e887bde07630b4d0e715b3e8991.

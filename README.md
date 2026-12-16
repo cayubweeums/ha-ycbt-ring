@@ -24,7 +24,7 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | --- | --- |
 | Battery | deviceInfo |
 | Firmware (sensor) | deviceInfo `0x0200` — live installed version; also writes device-registry `sw_version` on each successful sync |
-| Firmware (update) | hourly check vs installed: default SmartHealth CDN (`TK5.plist`), or optional **custom firmware repo** (`firmware.json` channel — see [docs/FIRMWARE-CHANNEL.md](docs/FIRMWARE-CHANNEL.md)); Install downloads + verifies (SHA on custom); AE00 flash gated until native auth is in-tree (`ae00_auth_unavailable`) |
+| Firmware (update) | hourly check vs installed: default SmartHealth CDN (`TK5.plist`), or optional **custom firmware repo** (`firmware.json` channel — see [docs/FIRMWARE-CHANNEL.md](docs/FIRMWARE-CHANNEL.md)); Install downloads + verifies (SHA on custom) then AE00 dual-pass flash (pure-Python E1, or BYO `libjl_ota_auth.so` under `<config>/ycbt_ring/`) |
 | Steps | history ALL |
 | Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |

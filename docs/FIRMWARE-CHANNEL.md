@@ -97,19 +97,36 @@ Update entity progress / attributes use these phases and codes:
 | `download_failed` | HTTP error fetching UFW |
 | `sha256_mismatch` | Downloaded bytes ≠ declared hash |
 | `size_mismatch` | Declared `size` ≠ file length |
-| `ae00_auth_unavailable` | Flash gated until portable RCSP auth ships in HA |
+| `ae00_auth_unavailable` | Pure-Python E1 vector mismatch and no matching BYO `.so` |
+| `flash_failed` | AE00 dual-pass OTA failed after auth |
 | `flash_in_progress` | Re-entrant Install |
 | `offer_missing` | No selectable offer |
 
-Logs: `custom_components.ycbt_ring` INFO for phase transitions; DEBUG for URLs/hashes (never log MAC allowlists from CDN into custom path).
+Logs: `custom_components.ycbt_ring` INFO for phase transitions + AE00 dual-pass status; DEBUG for URLs/hashes (never log MAC allowlists from CDN into custom path).
+
+## AE00 flash (auth + dual-pass)
+
+Install downloads + verifies, then flashes over AE00 when auth resolves:
+
+1. **Pure-Python** `jl_auth.function_E1test` when offline vector `00..0f` → `e5807e887bde07630b4d0e715b3e8991` (default; no vendor binary).
+2. Else **BYO** native oracle: drop `libjl_ota_auth.so` at
+   `<HA config>/ycbt_ring/libjl_ota_auth.so` (or set env `YCBT_JL_OTA_AUTH_SO`).
+   The `.so` is **not** redistributed with this integration — extract from JieLi
+   JL_OTA / SmartHealth yourself. HA must be able to `dlopen` it on the host
+   architecture (Android NEEDED libs / libc shim are your problem).
+
+Dual-pass: status **128** → hunt **MAC+1** loader after fresh ADV; status **9** →
+soft reconnect **same** app MAC (never MAC+1). Exact E5 lengths + serialized
+GATT writes + scan-before-connect are required for pass 2.
 
 ## Stock vs custom
 
 - **Stock users:** leave source `stock_cdn`. Optional CFW features (e.g. sleep stage `S:`) stay unknown — sync still works.
-- **Custom users:** point at a repo that follows this contract. Flash still requires AE00 mutual auth; until the portable oracle is in-tree, Install stops after verified download with `ae00_auth_unavailable` and leaves the UFW under HA `.storage/ycbt_ring/firmware/` for a host flasher.
+- **Custom users:** point at a repo that follows this contract. Install verifies SHA then runs the same AE00 dual-pass flash path.
 
 ## Brick / safety
 
 - Prefer packer-valid CDN-shaped images only.
 - Dual-pass OTA: expect status 128 → MAC+1 loader → pass 2; status 9 is not loader hunt.
 - Charge ≥ configured `min_battery_pct`; keep the ring near a Bluetooth adapter/proxy.
+- Never stream a UFW except through the Update entity Install path (download + verify first).
