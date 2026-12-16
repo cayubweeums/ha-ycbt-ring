@@ -22,6 +22,20 @@ UUID_NOTIFY = "0000ae02-0000-1000-8000-00805f9b34fb"
 
 DEFAULT_NAME_PREFIXES = ("ET25SE_BLE", "ET25", "D890", "D578", "D168", "AT-D")
 
+# ESPHome Bluetooth Proxy treats write_gatt_char(..., response=False) as
+# fire-and-forget TCP send_message() with zero backpressure. Spacing each ATT
+# write-without-response chunk prevents ESP32 Bluedroid TX buffer drops mid-E5
+# frame (which abort OTA with E6 status 4).
+DEFAULT_WWR_CHUNK_DELAY = 0.02
+
+UPDATE_RESULT = {
+    1: "received-data check failed",
+    2: "device reported update failed",
+    3: "upgrade key / firmware does not match this device",
+    4: "remote file read / transfer verification failed",
+    5: "flash erase failed",
+}
+
 INQUIRE_RESULT = {
     0: "OK - device will update",
     1: "device busy / not ready",
@@ -94,11 +108,16 @@ class AnytoneBtOta:
         *,
         connect_fn: Callable[[Any], Any] | None = None,
         find_device_fn: Callable[..., Any] | None = None,
+        wwr_chunk_delay: float = DEFAULT_WWR_CHUNK_DELAY,
     ):
         self._use_auth = use_auth
         self._auth_backend = auth_backend
-        # TK5: write-with-response; WWR drops mid-frame on large E5.
+        # TK5: prefer write-with-response when supported; when AE01 only exposes
+        # write-without-response, pace ATT chunks for ESPHome BLE proxies.
+        self._prefer_wwr = write_without_response
         self._wwr = write_without_response
+        self._wwr_chunk_delay = max(0.0, float(wwr_chunk_delay))
+        self._max_wwr_size: Optional[int] = None
         self._log = log_cb
         self._connect_fn = connect_fn
         self._find_device_fn = find_device_fn
@@ -120,6 +139,8 @@ class AnytoneBtOta:
         self._transfer_started = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._write_lock: Optional[asyncio.Lock] = None
+        self._write_queue: Optional[asyncio.Queue[bytes]] = None
+        self._writer_task: Optional[asyncio.Task[None]] = None
 
     @staticmethod
     async def scan(timeout: float = 8.0, name_filter: Optional[str] = None):
@@ -140,7 +161,9 @@ class AnytoneBtOta:
 
     async def connect(self, address_or_device) -> None:
         self._loop = asyncio.get_running_loop()
+        await self._stop_writer()
         self._write_lock = asyncio.Lock()
+        self._ensure_writer()
         self.client = None
         self._address = getattr(address_or_device, "address", address_or_device)
         if self._connect_fn is not None:
@@ -156,13 +179,25 @@ class AnytoneBtOta:
         self._address = getattr(self.client, "address", self._address)
         self._log(f"connected: {self._address}")
         try:
-            acquire = getattr(getattr(self.client, "_backend", None), "_acquire_mtu", None)
-            if acquire is not None:
-                await acquire()
+            # Walk wrapper chain (e.g. HaBleakClientWrapper ->
+            # BleakClientWithServiceCache -> BleakClientBlueZDBus) to reach
+            # _acquire_mtu() when the backend needs it to populate mtu_size.
+            obj: Any = self.client
+            seen: set[int] = set()
+            for _ in range(5):
+                if obj is None or id(obj) in seen:
+                    break
+                seen.add(id(obj))
+                acquire = getattr(obj, "_acquire_mtu", None)
+                if callable(acquire):
+                    await acquire()
+                    break
+                obj = getattr(obj, "_backend", None)
             self._mtu = max(self.client.mtu_size, 23)
         except Exception:
             self._mtu = 23
-        self._log(f"ATT MTU: {self._mtu}")
+        self._wwr = self._prefer_wwr
+        self._max_wwr_size = None
         try:
             ch = self.client.services.get_characteristic(UUID_WRITE)
             props = set(ch.properties) if ch else set()
@@ -170,8 +205,16 @@ class AnytoneBtOta:
                 self._wwr = False
             elif not self._wwr and "write" not in props and "write-without-response" in props:
                 self._wwr = True
+            max_wwr = getattr(ch, "max_write_without_response_size", None) if ch else None
+            if isinstance(max_wwr, int) and max_wwr >= 20:
+                self._max_wwr_size = max_wwr
         except Exception:
             pass
+        self._log(
+            f"ATT MTU: {self._mtu} max_wwr={self._max_wwr_size} "
+            f"chunk={self._chunk_size()} wwr={self._wwr} "
+            f"delay={self._wwr_chunk_delay if self._wwr else 0.0:.3f}s"
+        )
         self._assembler = rcsp.PacketAssembler()
         self._pending.clear()
         self._auth = None
@@ -181,6 +224,7 @@ class AnytoneBtOta:
             await self._authenticate()
 
     async def disconnect(self) -> None:
+        await self._stop_writer()
         if self.client and self.client.is_connected:
             try:
                 await self.client.stop_notify(UUID_NOTIFY)
@@ -194,6 +238,17 @@ class AnytoneBtOta:
     async def __aexit__(self, *exc):
         await self.disconnect()
 
+    def _chunk_size(self) -> int:
+        mtu_chunk = max(self._mtu - 3, 20)
+        if self._wwr and self._max_wwr_size is not None:
+            # HA/Bleak wrappers can report default mtu_size=23 even when the
+            # characteristic already exposes the real negotiated WWR size
+            # (e.g. 182 on TK5); do not crush 182 down to 20.
+            if self._mtu <= 23 and self._max_wwr_size > 20:
+                return self._max_wwr_size
+            return max(min(mtu_chunk, self._max_wwr_size), 20)
+        return mtu_chunk
+
     async def _write_raw(self, data: bytes) -> None:
         # Serialize every ATT write so multi-chunk RCSP frames never interleave.
         lock = self._write_lock
@@ -201,21 +256,60 @@ class AnytoneBtOta:
             lock = asyncio.Lock()
             self._write_lock = lock
         async with lock:
-            chunk = max(self._mtu - 3, 20)
+            chunk = self._chunk_size()
             for i in range(0, len(data), chunk):
                 await self.client.write_gatt_char(
                     self._write_char, data[i:i + chunk], response=not self._wwr
                 )
+                if self._wwr and self._wwr_chunk_delay > 0:
+                    await asyncio.sleep(self._wwr_chunk_delay)
 
-    def _schedule_write(self, data: bytes) -> None:
-        async def _run() -> None:
+    def _ensure_writer(self) -> asyncio.Queue[bytes]:
+        if self._write_queue is None:
+            self._write_queue = asyncio.Queue()
+        if self._writer_task is None or self._writer_task.done():
+            loop = self._loop or asyncio.get_running_loop()
+            self._loop = loop
+            self._writer_task = loop.create_task(self._writer_loop())
+        return self._write_queue
+
+    async def _writer_loop(self) -> None:
+        queue = self._write_queue
+        if queue is None:
+            return
+        while True:
+            data = await queue.get()
             try:
                 await self._write_raw(data)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 self._log(f"write failed: {e!r}")
                 self._fail_transfer(e)
+                if self._auth_future and not self._auth_future.done():
+                    self._auth_future.set_exception(e)
+            finally:
+                queue.task_done()
 
-        asyncio.ensure_future(_run())
+    async def _drain_writes(self, timeout: float = 15.0) -> None:
+        queue = self._write_queue
+        if queue is None:
+            return
+        await asyncio.wait_for(queue.join(), timeout=timeout)
+
+    async def _stop_writer(self) -> None:
+        task = self._writer_task
+        self._writer_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._write_queue = None
+
+    def _schedule_write(self, data: bytes) -> None:
+        self._ensure_writer().put_nowait(data)
 
     def on_disconnect(self, client: Any = None) -> None:
         # Ignore late callbacks from a prior pass's client after reconnect.
@@ -350,6 +444,7 @@ class AnytoneBtOta:
         await self._write_raw(self._auth.initial_message())
         try:
             await asyncio.wait_for(self._auth_future, timeout)
+            await self._drain_writes(timeout=5.0)
         except asyncio.TimeoutError:
             raise OtaError(
                 "auth timed out. The device may not require auth (try --no-auth), "
@@ -419,9 +514,11 @@ class AnytoneBtOta:
                 await self._reboot_and_reconnect(way=0, prefer_loader=prefer_loader)
                 continue
 
-            _RESULT = {1: "received-data check failed", 2: "device reported update failed",
-                       3: "upgrade key / firmware does not match this device"}
-            raise OtaError(f"update failed (code {result}: {_RESULT.get(result, 'unknown')})")
+            raise OtaError(
+                f"update failed (code {result}: {UPDATE_RESULT.get(result, 'unknown')}; "
+                f"pass={pass_no}, sent={self._sent}/{self._content_size}, "
+                f"mtu={self._mtu}, wwr={self._wwr})"
+            )
 
     async def _run_ota_pass(self, transfer_timeout: float):
         ufw = self._ufw
@@ -470,6 +567,12 @@ class AnytoneBtOta:
             await asyncio.wait_for(self._transfer_done, transfer_timeout)
         except asyncio.TimeoutError:
             raise OtaError("timed out during firmware block transfer")
+        if self._transfer_error:
+            raise self._transfer_error
+        try:
+            await self._drain_writes(timeout=15.0)
+        except asyncio.TimeoutError:
+            raise OtaError("timed out flushing queued OTA responses")
         if self._transfer_error:
             raise self._transfer_error
         self._progress(self._content_size or len(ufw), self._content_size or len(ufw))

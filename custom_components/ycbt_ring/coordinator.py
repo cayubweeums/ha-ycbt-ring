@@ -354,12 +354,19 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """True while an AE00 OTA flash owns the ring BLE link."""
         return self._ota_active
 
+    OTA_POST_POLL_SETTLE_S = 2.0
+
     @asynccontextmanager
-    async def async_ota_session(self) -> AsyncIterator[None]:
+    async def async_ota_session(
+        self, *, settle_after_poll: float = OTA_POST_POLL_SETTLE_S
+    ) -> AsyncIterator[None]:
         """Pause scheduled BLE polls and wait for any in-flight sync to finish."""
         self._ota_active = True
         try:
+            was_locked = self._ble_lock.locked()
             async with self._ble_lock:
+                if was_locked and settle_after_poll > 0:
+                    await asyncio.sleep(settle_after_poll)
                 yield
         finally:
             self._ota_active = False

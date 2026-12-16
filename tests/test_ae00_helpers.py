@@ -370,7 +370,7 @@ def test_coordinator_ota_session_pauses_polls_and_waits_for_inflight(monkeypatch
         ota_release = asyncio.Event()
 
         async def _run_ota():
-            async with coord.async_ota_session():
+            async with coord.async_ota_session(settle_after_poll=0.0):
                 ota_entered.set()
                 await ota_release.wait()
 
@@ -403,9 +403,406 @@ def test_coordinator_ota_session_pauses_polls_and_waits_for_inflight(monkeypatch
 
         # 4. OTA session still clears ota_active on exception.
         with pytest.raises(RuntimeError, match="boom"):
-            async with coord.async_ota_session():
+            async with coord.async_ota_session(settle_after_poll=0.0):
                 assert coord.ota_active is True
                 raise RuntimeError("boom")
         assert coord.ota_active is False
 
     asyncio.run(_run())
+
+
+def test_coordinator_ota_session_settles_only_when_poll_contended(monkeypatch) -> None:
+    coord_mod, _ha_bt, _brc = _load_with_ha_stubs(monkeypatch, "coordinator")
+    sleeps: list[float] = []
+    orig_sleep = asyncio.sleep
+
+    async def _rec_sleep(delay: float) -> None:
+        if delay > 0:
+            sleeps.append(delay)
+        await orig_sleep(0)
+
+    monkeypatch.setattr(coord_mod.asyncio, "sleep", _rec_sleep)
+
+    async def _run() -> None:
+        coord = coord_mod.YcbtRingCoordinator(
+            hass=object(),
+            address="07:32:00:0E:B0:97",
+            name="TK5",
+        )
+        # Uncontended: no settle sleep needed.
+        async with coord.async_ota_session(settle_after_poll=1.5):
+            pass
+        assert sleeps == []
+
+        # Contended: waits for lock and sleeps once so ring BLE can settle.
+        await coord._ble_lock.acquire()
+
+        async def _enter():
+            async with coord.async_ota_session(settle_after_poll=1.5):
+                return coord.ota_active
+
+        task = asyncio.create_task(_enter())
+        await orig_sleep(0)
+        coord._ble_lock.release()
+        assert await task is True
+        assert sleeps == [1.5]
+
+    asyncio.run(_run())
+
+
+def test_wwr_chunk_pacing_and_per_connection_reset(monkeypatch) -> None:
+    sleeps: list[float] = []
+    orig_sleep = asyncio.sleep
+
+    async def _rec_sleep(delay: float) -> None:
+        if delay > 0:
+            sleeps.append(delay)
+        await orig_sleep(0)
+
+    monkeypatch.setattr(ae00_ota.asyncio, "sleep", _rec_sleep)
+
+    class _FakeChar:
+        def __init__(self, props: list[str], max_wwr: int | None = None):
+            self.properties = props
+            self.max_write_without_response_size = max_wwr
+
+    class _FakeClient:
+        def __init__(self, props: list[str], mtu: int = 247, max_wwr: int | None = None):
+            self.address = "07:32:00:0E:B0:97"
+            self.is_connected = True
+            self.mtu_size = mtu
+            self.writes: list[tuple[bytes, bool]] = []
+            self._ch = _FakeChar(props, max_wwr)
+
+            class _Services:
+                def __init__(self, ch):
+                    self._ch = ch
+
+                def get_characteristic(self, _uuid):
+                    return self._ch
+
+            self.services = _Services(self._ch)
+
+        async def start_notify(self, _uuid, _cb):
+            return None
+
+        async def stop_notify(self, _uuid):
+            return None
+
+        async def disconnect(self):
+            self.is_connected = False
+
+        async def write_gatt_char(self, _uuid, data: bytes, response: bool = True):
+            self.writes.append((bytes(data), response))
+
+    async def _run() -> None:
+        # 1. TK5-like WWR-only AE01 with max_write_without_response_size=182.
+        c1 = _FakeClient(["write-without-response"], mtu=247, max_wwr=182)
+
+        async def _connect1(_dev):
+            return c1
+
+        ota = ae00_ota.AnytoneBtOta(
+            use_auth=False,
+            write_without_response=False,
+            connect_fn=_connect1,
+            wwr_chunk_delay=0.02,
+        )
+        await ota.connect("07:32:00:0E:B0:97")
+        assert ota._wwr is True
+        assert ota._chunk_size() == 182
+
+        payload = bytes(range(256)) * 2 + b"\xaa" * 10  # 522B E5-sized frame -> 3 chunks
+        await ota._write_raw(payload)
+        assert [len(w[0]) for w in c1.writes] == [182, 182, 158]
+        assert all(w[1] is False for w in c1.writes)
+        assert sleeps == [0.02, 0.02, 0.02]
+        await ota.disconnect()
+
+        # 2. Reconnect to a client whose AE01 supports write-with-response:
+        #    _wwr must reset back to _prefer_wwr (False) and skip WWR sleeps.
+        sleeps.clear()
+        c2 = _FakeClient(["write", "write-without-response"], mtu=247, max_wwr=182)
+
+        async def _connect2(_dev):
+            return c2
+
+        ota._connect_fn = _connect2
+        await ota.connect("07:32:00:0E:B0:98")
+        assert ota._wwr is False
+        assert ota._chunk_size() == 244
+        await ota._write_raw(payload)
+        assert [len(w[0]) for w in c2.writes] == [244, 244, 34]
+        assert all(w[1] is True for w in c2.writes)
+        assert sleeps == []
+        await ota.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_fifo_writer_drains_pipelined_e5_before_e6_and_decodes_code4() -> None:
+    """Pipelined E5 replies + E5(0,0) ACK must all flush FIFO before E6 is sent."""
+
+    class _FakeChar:
+        properties = ["write-without-response"]
+        max_write_without_response_size = 244
+
+    class _FakeRingClient:
+        def __init__(self):
+            self.address = "07:32:00:0E:B0:97"
+            self.is_connected = True
+            self.mtu_size = 247
+            self.notify_cb = None
+            self.rx_asm = ae00_rcsp.PacketAssembler()
+            self.received_pkts: list[ae00_rcsp.Packet] = []
+
+            class _Services:
+                @staticmethod
+                def get_characteristic(_uuid):
+                    return _FakeChar()
+
+            self.services = _Services()
+
+        async def start_notify(self, _uuid, cb):
+            self.notify_cb = cb
+
+        async def stop_notify(self, _uuid):
+            return None
+
+        async def disconnect(self):
+            self.is_connected = False
+
+        async def write_gatt_char(self, _uuid, data: bytes, response: bool = True):
+            # Yield so concurrent tasks would interleave if FIFO queue were missing.
+            await asyncio.sleep(0)
+            for pkt in self.rx_asm.feed(bytes(data)):
+                self.received_pkts.append(pkt)
+                self._respond(pkt)
+
+        def _respond(self, pkt: ae00_rcsp.Packet) -> None:
+            if pkt.is_response:
+                return
+            if pkt.opcode == ae00_rcsp.CMD_GET_TARGET_INFO:
+                # Minimal single-backup TargetInfo TLV (type 8: double=0, boot=1, way=0)
+                tlv = bytes([4, 8, 0, 1, 0])
+                self._notify(ae00_rcsp.build_response(pkt.opcode, pkt.sn, 0, tlv))
+            elif pkt.opcode == ae00_rcsp.CMD_OTA_GET_DEVICE_UPDATE_FILE_INFO_OFFSET:
+                self._notify(ae00_rcsp.build_response(pkt.opcode, pkt.sn, 0, bytes(6)))
+            elif pkt.opcode == ae00_rcsp.CMD_OTA_INQUIRE_DEVICE_IF_CAN_UPDATE:
+                self._notify(ae00_rcsp.build_response(pkt.opcode, pkt.sn, 0, bytes([0])))
+            elif pkt.opcode == ae00_rcsp.CMD_OTA_ENTER_UPDATE_MODE:
+                self._notify(ae00_rcsp.build_response(pkt.opcode, pkt.sn, 0, bytes([0])))
+                # Send E8 + TWO pipelined 512B E5 requests + E5(0,0) back-to-back.
+                self._notify(
+                    ae00_rcsp.build_command(
+                        ae00_rcsp.CMD_OTA_NOTIFY_UPDATE_CONTENT_SIZE,
+                        10,
+                        (1024).to_bytes(4, "big") + (0).to_bytes(4, "big"),
+                    )
+                )
+                self._notify(
+                    ae00_rcsp.build_command(
+                        ae00_rcsp.CMD_OTA_SEND_FIRMWARE_UPDATE_BLOCK,
+                        11,
+                        (0).to_bytes(4, "big") + (512).to_bytes(2, "big"),
+                    )
+                )
+                self._notify(
+                    ae00_rcsp.build_command(
+                        ae00_rcsp.CMD_OTA_SEND_FIRMWARE_UPDATE_BLOCK,
+                        12,
+                        (512).to_bytes(4, "big") + (512).to_bytes(2, "big"),
+                    )
+                )
+                self._notify(
+                    ae00_rcsp.build_command(
+                        ae00_rcsp.CMD_OTA_SEND_FIRMWARE_UPDATE_BLOCK,
+                        13,
+                        bytes(6),
+                    )
+                )
+            elif pkt.opcode == ae00_rcsp.CMD_OTA_GET_DEVICE_REFRESH_FIRMWARE_STATUS:
+                self._notify(ae00_rcsp.build_response(pkt.opcode, pkt.sn, 0, bytes([4])))
+
+        def _notify(self, frame: bytes) -> None:
+            assert self.notify_cb is not None
+            self.notify_cb(None, bytearray(frame))
+
+    async def _run() -> None:
+        ring = _FakeRingClient()
+
+        async def _connect(_dev):
+            return ring
+
+        ota = ae00_ota.AnytoneBtOta(
+            use_auth=False,
+            write_without_response=False,
+            connect_fn=_connect,
+            wwr_chunk_delay=0.0,
+        )
+        ufw = bytes(i & 0xFF for i in range(1024))
+        await ota.connect("07:32:00:0E:B0:97")
+        with pytest.raises(ae00_ota.OtaError) as exc_info:
+            await ota.upgrade(ufw)
+        await ota.disconnect()
+
+        # Verify decoded code 4 + diagnostic metadata.
+        msg = str(exc_info.value)
+        assert "code 4: remote file read / transfer verification failed" in msg
+        assert "pass=1" in msg
+        assert "sent=1024/1024" in msg
+        assert "mtu=247" in msg
+        assert "wwr=True" in msg
+
+        # Verify strict FIFO order: E8(sn=10), E5(sn=11, 512B), E5(sn=12, 512B),
+        # E5(sn=13, 0B) MUST all precede E6!
+        tail = [(p.opcode, p.is_response, p.sn, len(p.param)) for p in ring.received_pkts[-5:]]
+        assert tail == [
+            (ae00_rcsp.CMD_OTA_NOTIFY_UPDATE_CONTENT_SIZE, True, 10, 0),
+            (ae00_rcsp.CMD_OTA_SEND_FIRMWARE_UPDATE_BLOCK, True, 11, 512),
+            (ae00_rcsp.CMD_OTA_SEND_FIRMWARE_UPDATE_BLOCK, True, 12, 512),
+            (ae00_rcsp.CMD_OTA_SEND_FIRMWARE_UPDATE_BLOCK, True, 13, 0),
+            (ae00_rcsp.CMD_OTA_GET_DEVICE_REFRESH_FIRMWARE_STATUS, False, tail[-1][2], 0),
+        ]
+
+    asyncio.run(_run())
+
+
+def test_wrapped_client_acquire_mtu_and_default_mtu23_max_wwr_fallback() -> None:
+    """HA wraps BleakClient (HaBleakClientWrapper -> BleakClientWithServiceCache -> backend).
+
+    1. connect() must walk nested _backend wrappers to call _acquire_mtu().
+    2. If mtu_size still reports default 23 while max_write_without_response_size
+       is > 20 (e.g. 182 on TK5), _chunk_size() must use max_wwr instead of 20.
+    """
+
+    class _FakeChar:
+        def __init__(self, max_wwr: int | None):
+            self.properties = ["write-without-response"]
+            self.max_write_without_response_size = max_wwr
+
+    class _FakeServices:
+        def __init__(self, ch):
+            self._ch = ch
+
+        def get_characteristic(self, _uuid):
+            return self._ch
+
+    class _DeepBackend:
+        def __init__(self, acquired_mtu: int):
+            self.acquired = False
+            self._acquired_mtu = acquired_mtu
+            self.mtu = 23
+
+        async def _acquire_mtu(self):
+            self.acquired = True
+            self.mtu = self._acquired_mtu
+
+    class _MidWrapper:
+        def __init__(self, backend):
+            self._backend = backend
+
+    class _OuterHaWrapper:
+        def __init__(self, deep: _DeepBackend | None, *, static_mtu: int = 23, max_wwr: int | None = None):
+            self.address = "07:32:00:0E:B0:97"
+            self.is_connected = True
+            self._deep = deep
+            self._static_mtu = static_mtu
+            self._backend = _MidWrapper(deep) if deep is not None else None
+            self.services = _FakeServices(_FakeChar(max_wwr))
+            self.writes: list[bytes] = []
+
+        @property
+        def mtu_size(self) -> int:
+            return self._deep.mtu if self._deep is not None else self._static_mtu
+
+        async def start_notify(self, _uuid, _cb):
+            return None
+
+        async def stop_notify(self, _uuid):
+            return None
+
+        async def disconnect(self):
+            self.is_connected = False
+
+        async def write_gatt_char(self, _uuid, data: bytes, response: bool = True):
+            self.writes.append(bytes(data))
+
+    async def _run() -> None:
+        # Case 1: Deep BlueZ backend behind two HA wrappers acquires MTU=185.
+        deep = _DeepBackend(acquired_mtu=185)
+        wrapped = _OuterHaWrapper(deep, max_wwr=182)
+        ota = ae00_ota.AnytoneBtOta(
+            use_auth=False,
+            write_without_response=False,
+            connect_fn=lambda _d: asyncio.sleep(0, result=wrapped),
+            wwr_chunk_delay=0.0,
+        )
+        await ota.connect("07:32:00:0E:B0:97")
+        assert deep.acquired is True
+        assert ota._mtu == 185
+        assert ota._chunk_size() == 182
+        await ota._write_raw(b"\x55" * 521)
+        assert [len(w) for w in wrapped.writes] == [182, 182, 157]
+        await ota.disconnect()
+
+        # Case 2: No _acquire_mtu (mtu_size stays 23), but characteristic reports
+        # negotiated max_write_without_response_size=182 -> still 3 chunks, not 27!
+        no_acq = _OuterHaWrapper(None, static_mtu=23, max_wwr=182)
+        ota._connect_fn = lambda _d: asyncio.sleep(0, result=no_acq)
+        await ota.connect("07:32:00:0E:B0:97")
+        assert ota._mtu == 23
+        assert ota._chunk_size() == 182
+        await ota._write_raw(b"\x55" * 521)
+        assert [len(w) for w in no_acq.writes] == [182, 182, 157]
+        await ota.disconnect()
+
+        # Case 3: Genuine MTU=23 link (max_wwr=20) -> 20B chunks.
+        small = _OuterHaWrapper(None, static_mtu=23, max_wwr=20)
+        ota._connect_fn = lambda _d: asyncio.sleep(0, result=small)
+        await ota.connect("07:32:00:0E:B0:97")
+        assert ota._chunk_size() == 20
+        await ota.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_ae00_flash_uses_executor_for_ufw_read(monkeypatch, tmp_path) -> None:
+    """async_flash_ufw must read the .ufw via hass.async_add_executor_job (no event-loop I/O)."""
+    ae00_flash, ha_bt, _brc = _load_with_ha_stubs(monkeypatch, "ae00_flash")
+    ufw = tmp_path / "fw.ufw"
+    ufw.write_bytes(b"\x00" * 128)
+    executor_calls: list[str] = []
+
+    class _FakeHass:
+        class config:
+            @staticmethod
+            def path():
+                return str(tmp_path)
+
+        async def async_add_executor_job(self, func, *args):
+            executor_calls.append(getattr(func, "__name__", repr(func)))
+            return func(*args)
+
+    ha_bt.async_ble_device_from_address = lambda _hass, _addr, connectable=True: None
+
+    async def _fast_sleep(_s: float) -> None:
+        return None
+
+    async def _no_adv(_hass, address: str, *, timeout: float = 25.0):
+        raise ae00_ota.OtaError(f"not advertising: {address}")
+
+    monkeypatch.setattr(ae00_flash.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(ae00_flash, "_wait_for_adv", _no_adv)
+
+    # Fails cleanly at _wait_for_adv after loading UFW through executor.
+    with pytest.raises(ae00_ota.OtaError, match="not advertising"):
+        asyncio.run(
+            ae00_flash.async_flash_ufw(
+                _FakeHass(),
+                address="07:32:00:0E:B0:97",
+                ufw_path=ufw,
+                transfer_timeout=1.0,
+            )
+        )
+    assert executor_calls == ["_read_ufw_bytes"]

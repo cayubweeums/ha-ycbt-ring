@@ -25,14 +25,29 @@ async def _wait_for_adv(
     """Poll HA scanners until the MAC is seen (scan-before-connect)."""
     addr = address.upper()
     deadline = asyncio.get_running_loop().time() + timeout
+    last_info_fn = getattr(bluetooth, "async_last_service_info", None)
     while asyncio.get_running_loop().time() < deadline:
         ble = bluetooth.async_ble_device_from_address(hass, addr, connectable=True)
         if ble is not None:
             rssi = getattr(ble, "rssi", None)
-            _LOGGER.info("ae00 ADV found address=%s rssi=%s", addr, rssi)
+            source = None
+            if callable(last_info_fn):
+                info = last_info_fn(hass, addr, connectable=True)
+                if info is not None:
+                    rssi = getattr(info, "rssi", rssi)
+                    source = getattr(info, "source", None)
+            _LOGGER.info(
+                "ae00 ADV found address=%s rssi=%s source=%s", addr, rssi, source
+            )
             return ble
         await asyncio.sleep(0.4)
     raise OtaError(f"not advertising: {address}")
+
+
+def _read_ufw_bytes(ufw_path: Path) -> bytes:
+    if not ufw_path.is_file():
+        raise OtaError(f"missing ufw: {ufw_path}")
+    return ufw_path.read_bytes()
 
 
 async def async_flash_ufw(
@@ -48,9 +63,11 @@ async def async_flash_ufw(
     Raises AuthUnavailableError when no E1 backend matches the host vector.
     Raises OtaError on protocol / link failure.
     """
-    if not ufw_path.is_file():
-        raise OtaError(f"missing ufw: {ufw_path}")
-    ufw = ufw_path.read_bytes()
+    executor = getattr(hass, "async_add_executor_job", None)
+    if callable(executor):
+        ufw = await executor(_read_ufw_bytes, ufw_path)
+    else:
+        ufw = _read_ufw_bytes(ufw_path)
     if len(ufw) < 64:
         raise OtaError("ufw file too small to be valid")
 
