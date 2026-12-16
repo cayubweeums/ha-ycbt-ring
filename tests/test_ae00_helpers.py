@@ -666,3 +666,143 @@ def test_fifo_writer_drains_pipelined_e5_before_e6_and_decodes_code4() -> None:
         ]
 
     asyncio.run(_run())
+
+
+def test_wrapped_client_acquire_mtu_and_default_mtu23_max_wwr_fallback() -> None:
+    """HA wraps BleakClient (HaBleakClientWrapper -> BleakClientWithServiceCache -> backend).
+
+    1. connect() must walk nested _backend wrappers to call _acquire_mtu().
+    2. If mtu_size still reports default 23 while max_write_without_response_size
+       is > 20 (e.g. 182 on TK5), _chunk_size() must use max_wwr instead of 20.
+    """
+
+    class _FakeChar:
+        def __init__(self, max_wwr: int | None):
+            self.properties = ["write-without-response"]
+            self.max_write_without_response_size = max_wwr
+
+    class _FakeServices:
+        def __init__(self, ch):
+            self._ch = ch
+
+        def get_characteristic(self, _uuid):
+            return self._ch
+
+    class _DeepBackend:
+        def __init__(self, acquired_mtu: int):
+            self.acquired = False
+            self._acquired_mtu = acquired_mtu
+            self.mtu = 23
+
+        async def _acquire_mtu(self):
+            self.acquired = True
+            self.mtu = self._acquired_mtu
+
+    class _MidWrapper:
+        def __init__(self, backend):
+            self._backend = backend
+
+    class _OuterHaWrapper:
+        def __init__(self, deep: _DeepBackend | None, *, static_mtu: int = 23, max_wwr: int | None = None):
+            self.address = "07:32:00:0E:B0:97"
+            self.is_connected = True
+            self._deep = deep
+            self._static_mtu = static_mtu
+            self._backend = _MidWrapper(deep) if deep is not None else None
+            self.services = _FakeServices(_FakeChar(max_wwr))
+            self.writes: list[bytes] = []
+
+        @property
+        def mtu_size(self) -> int:
+            return self._deep.mtu if self._deep is not None else self._static_mtu
+
+        async def start_notify(self, _uuid, _cb):
+            return None
+
+        async def stop_notify(self, _uuid):
+            return None
+
+        async def disconnect(self):
+            self.is_connected = False
+
+        async def write_gatt_char(self, _uuid, data: bytes, response: bool = True):
+            self.writes.append(bytes(data))
+
+    async def _run() -> None:
+        # Case 1: Deep BlueZ backend behind two HA wrappers acquires MTU=185.
+        deep = _DeepBackend(acquired_mtu=185)
+        wrapped = _OuterHaWrapper(deep, max_wwr=182)
+        ota = ae00_ota.AnytoneBtOta(
+            use_auth=False,
+            write_without_response=False,
+            connect_fn=lambda _d: asyncio.sleep(0, result=wrapped),
+            wwr_chunk_delay=0.0,
+        )
+        await ota.connect("07:32:00:0E:B0:97")
+        assert deep.acquired is True
+        assert ota._mtu == 185
+        assert ota._chunk_size() == 182
+        await ota._write_raw(b"\x55" * 521)
+        assert [len(w) for w in wrapped.writes] == [182, 182, 157]
+        await ota.disconnect()
+
+        # Case 2: No _acquire_mtu (mtu_size stays 23), but characteristic reports
+        # negotiated max_write_without_response_size=182 -> still 3 chunks, not 27!
+        no_acq = _OuterHaWrapper(None, static_mtu=23, max_wwr=182)
+        ota._connect_fn = lambda _d: asyncio.sleep(0, result=no_acq)
+        await ota.connect("07:32:00:0E:B0:97")
+        assert ota._mtu == 23
+        assert ota._chunk_size() == 182
+        await ota._write_raw(b"\x55" * 521)
+        assert [len(w) for w in no_acq.writes] == [182, 182, 157]
+        await ota.disconnect()
+
+        # Case 3: Genuine MTU=23 link (max_wwr=20) -> 20B chunks.
+        small = _OuterHaWrapper(None, static_mtu=23, max_wwr=20)
+        ota._connect_fn = lambda _d: asyncio.sleep(0, result=small)
+        await ota.connect("07:32:00:0E:B0:97")
+        assert ota._chunk_size() == 20
+        await ota.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_ae00_flash_uses_executor_for_ufw_read(monkeypatch, tmp_path) -> None:
+    """async_flash_ufw must read the .ufw via hass.async_add_executor_job (no event-loop I/O)."""
+    ae00_flash, ha_bt, _brc = _load_with_ha_stubs(monkeypatch, "ae00_flash")
+    ufw = tmp_path / "fw.ufw"
+    ufw.write_bytes(b"\x00" * 128)
+    executor_calls: list[str] = []
+
+    class _FakeHass:
+        class config:
+            @staticmethod
+            def path():
+                return str(tmp_path)
+
+        async def async_add_executor_job(self, func, *args):
+            executor_calls.append(getattr(func, "__name__", repr(func)))
+            return func(*args)
+
+    ha_bt.async_ble_device_from_address = lambda _hass, _addr, connectable=True: None
+
+    async def _fast_sleep(_s: float) -> None:
+        return None
+
+    async def _no_adv(_hass, address: str, *, timeout: float = 25.0):
+        raise ae00_ota.OtaError(f"not advertising: {address}")
+
+    monkeypatch.setattr(ae00_flash.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(ae00_flash, "_wait_for_adv", _no_adv)
+
+    # Fails cleanly at _wait_for_adv after loading UFW through executor.
+    with pytest.raises(ae00_ota.OtaError, match="not advertising"):
+        asyncio.run(
+            ae00_flash.async_flash_ufw(
+                _FakeHass(),
+                address="07:32:00:0E:B0:97",
+                ufw_path=ufw,
+                transfer_timeout=1.0,
+            )
+        )
+    assert executor_calls == ["_read_ufw_bytes"]

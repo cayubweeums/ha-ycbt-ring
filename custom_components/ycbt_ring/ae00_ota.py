@@ -179,9 +179,20 @@ class AnytoneBtOta:
         self._address = getattr(self.client, "address", self._address)
         self._log(f"connected: {self._address}")
         try:
-            acquire = getattr(getattr(self.client, "_backend", None), "_acquire_mtu", None)
-            if acquire is not None:
-                await acquire()
+            # Walk wrapper chain (e.g. HaBleakClientWrapper ->
+            # BleakClientWithServiceCache -> BleakClientBlueZDBus) to reach
+            # _acquire_mtu() when the backend needs it to populate mtu_size.
+            obj: Any = self.client
+            seen: set[int] = set()
+            for _ in range(5):
+                if obj is None or id(obj) in seen:
+                    break
+                seen.add(id(obj))
+                acquire = getattr(obj, "_acquire_mtu", None)
+                if callable(acquire):
+                    await acquire()
+                    break
+                obj = getattr(obj, "_backend", None)
             self._mtu = max(self.client.mtu_size, 23)
         except Exception:
             self._mtu = 23
@@ -200,8 +211,9 @@ class AnytoneBtOta:
         except Exception:
             pass
         self._log(
-            f"ATT MTU: {self._mtu} chunk={self._chunk_size()} "
-            f"wwr={self._wwr} delay={self._wwr_chunk_delay if self._wwr else 0.0:.3f}s"
+            f"ATT MTU: {self._mtu} max_wwr={self._max_wwr_size} "
+            f"chunk={self._chunk_size()} wwr={self._wwr} "
+            f"delay={self._wwr_chunk_delay if self._wwr else 0.0:.3f}s"
         )
         self._assembler = rcsp.PacketAssembler()
         self._pending.clear()
@@ -227,10 +239,15 @@ class AnytoneBtOta:
         await self.disconnect()
 
     def _chunk_size(self) -> int:
-        chunk = max(self._mtu - 3, 20)
+        mtu_chunk = max(self._mtu - 3, 20)
         if self._wwr and self._max_wwr_size is not None:
-            chunk = min(chunk, self._max_wwr_size)
-        return max(chunk, 20)
+            # HA/Bleak wrappers can report default mtu_size=23 even when the
+            # characteristic already exposes the real negotiated WWR size
+            # (e.g. 182 on TK5); do not crush 182 down to 20.
+            if self._mtu <= 23 and self._max_wwr_size > 20:
+                return self._max_wwr_size
+            return max(min(mtu_chunk, self._max_wwr_size), 20)
+        return mtu_chunk
 
     async def _write_raw(self, data: bytes) -> None:
         # Serialize every ATT write so multi-chunk RCSP frames never interleave.

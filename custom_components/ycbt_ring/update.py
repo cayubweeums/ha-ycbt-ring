@@ -485,7 +485,6 @@ class YcbtRingFirmwareUpdate(
     async def _async_download_cdn_ufw(self, offer: FirmwareOffer) -> Path:
         """Download CDN zip and extract update.ufw into HA storage."""
         storage = Path(self.hass.config.path(".storage", DOMAIN, "firmware"))
-        storage.mkdir(parents=True, exist_ok=True)
         zip_path = storage / f"{DEFAULT_FIRMWARE_MODEL}-{offer.version}.zip"
         ufw_path = storage / f"{DEFAULT_FIRMWARE_MODEL}-{offer.version}.ufw"
 
@@ -494,34 +493,37 @@ class YcbtRingFirmwareUpdate(
         try:
             async with session.get(offer.url, timeout=ClientTimeout(total=120)) as resp:
                 resp.raise_for_status()
-                zip_path.write_bytes(await resp.read())
+                zip_bytes = await resp.read()
         except Exception as err:
             self._error_code = "download_failed"
             raise HomeAssistantError(f"CDN download failed: {err}") from err
 
-        self._set_phase("download", 25)
-        try:
+        def _extract_cdn_zip() -> int:
+            storage.mkdir(parents=True, exist_ok=True)
+            zip_path.write_bytes(zip_bytes)
             with zipfile.ZipFile(zip_path) as zf:
                 names = [n for n in zf.namelist() if n.lower().endswith(".ufw")]
                 if not names:
-                    self._error_code = "download_failed"
-                    raise HomeAssistantError(
-                        f"CDN zip has no .ufw member: {zip_path.name}"
-                    )
+                    raise ValueError(f"CDN zip has no .ufw member: {zip_path.name}")
                 with zf.open(names[0]) as src, ufw_path.open("wb") as dst:
                     dst.write(src.read())
-        except HomeAssistantError:
-            raise
+            return ufw_path.stat().st_size
+
+        self._set_phase("download", 25)
+        try:
+            ufw_size = await self.hass.async_add_executor_job(_extract_cdn_zip)
+        except ValueError as err:
+            self._error_code = "download_failed"
+            raise HomeAssistantError(str(err)) from err
         except Exception as err:
             self._error_code = "download_failed"
             raise HomeAssistantError(f"CDN zip extract failed: {err}") from err
-        _LOGGER.info("extracted %s (%s bytes)", ufw_path, ufw_path.stat().st_size)
+        _LOGGER.info("extracted %s (%s bytes)", ufw_path, ufw_size)
         return ufw_path
 
     async def _async_download_channel_ufw(self, offer: ChannelOffer) -> Path:
         """Download a channel .ufw and verify sha256 (+ optional size)."""
         storage = Path(self.hass.config.path(".storage", DOMAIN, "firmware"))
-        storage.mkdir(parents=True, exist_ok=True)
         safe_ver = offer.version.replace("/", "_")
         ufw_path = storage / f"{DEFAULT_FIRMWARE_MODEL}-cfw-{safe_ver}.ufw"
 
@@ -554,7 +556,12 @@ class YcbtRingFirmwareUpdate(
             raise HomeAssistantError(
                 f"CFW size mismatch: got {len(payload)} bytes, expected {offer.size}"
             )
-        ufw_path.write_bytes(payload)
+
+        def _write_ufw() -> None:
+            storage.mkdir(parents=True, exist_ok=True)
+            ufw_path.write_bytes(payload)
+
+        await self.hass.async_add_executor_job(_write_ufw)
         _LOGGER.info(
             "verified CFW %s (%s bytes, sha256 ok)", ufw_path, len(payload)
         )
@@ -562,7 +569,11 @@ class YcbtRingFirmwareUpdate(
 
     async def _async_flash_ufw(self, ufw_path: Path, *, label: str) -> None:
         """AE00 RCSP dual-pass flash (pure-Python E1 or BYO libjl_ota_auth.so)."""
-        if not ufw_path.is_file() or ufw_path.stat().st_size < 64:
+        def _stat_size() -> int:
+            return ufw_path.stat().st_size if ufw_path.is_file() else 0
+
+        ufw_size = await self.hass.async_add_executor_job(_stat_size)
+        if ufw_size < 64:
             self._error_code = "download_failed"
             raise HomeAssistantError(
                 f"Refusing flash: verified UFW missing or too small at {ufw_path}"
@@ -573,7 +584,7 @@ class YcbtRingFirmwareUpdate(
             "ae00 flash start label=%s path=%s bytes=%s address=%s",
             label,
             ufw_path,
-            ufw_path.stat().st_size,
+            ufw_size,
             self.coordinator.address,
         )
 
