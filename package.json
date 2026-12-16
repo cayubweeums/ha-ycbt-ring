@@ -1,7 +1,7 @@
 {
   "name": "ha-ycbt-ring",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Home Assistant YCBT / TK5 ring integration",
   "scripts": {
     "test": "python3 -m pytest tests/ -q",

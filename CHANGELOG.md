@@ -1,3 +1,9 @@
+## [0.2.2](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.2.1...v0.2.2) (2026-12-16)
+
+### Bug Fixes
+
+* **ota:** acquire real ATT MTU through HA wrappers, pace WWR chunks, and offload UFW I/O ([#16](https://github.com/cayubweeums/ha-ycbt-ring/issues/16)) ([3180082](https://github.com/cayubweeums/ha-ycbt-ring/commit/31800825464c6c02ed0828bb94b90fb222b58591))
+
 ## [0.2.1](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.2.0...v0.2.1) (2026-12-16)
 
 ### Bug Fixes
