@@ -236,6 +236,7 @@ def decode_history(name: str, data: bytes):
                 ok = valid_hr(v) if name == "HEART" else valid_spo2(v)
                 recs.append({"t": ring_time(ts), "value": v, "valid": ok})
             out["records"] = len(recs)
+            out["samples"] = recs
             out["first"] = recs[0] if recs else None
             out["last"] = recs[-1] if recs else None
             out["all_valid"] = all(r["valid"] for r in recs) if recs else None
@@ -273,6 +274,7 @@ def decode_history(name: str, data: bytes):
                     last_valid["blood_pressure_systolic"] = r["sys"]
                     last_valid["blood_pressure_diastolic"] = r["dia"]
             out["records"] = len(recs)
+            out["samples"] = recs
             out["sample_first_last"] = [recs[0], recs[-1]] if recs else None
             out["steps_day_totals"] = totals
             if last_valid:
@@ -288,6 +290,7 @@ def decode_history(name: str, data: bytes):
                 recs.append({"t": ring_time(ts), "hrv": hrv, "stress": stress,
                              "valid": valid_hrv(hrv)})
             out["records"] = len(recs)
+            out["samples"] = recs
             for r in reversed(recs):
                 if r["valid"]:
                     out["last_valid"] = {"hrv": r["hrv"], "t": r["t"]}

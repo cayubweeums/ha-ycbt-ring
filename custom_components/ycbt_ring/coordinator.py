@@ -15,6 +15,7 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import format_mac
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -43,9 +44,17 @@ from .const import (
     resolve_scan_interval_minutes,
     sleep_fingerprint,
 )
+from .scoring import score_nights
 from .sync import collect_metrics
 
 _LOGGER = logging.getLogger(__name__)
+_SCORE_INTERNAL_KEYS = (
+    "_sleep_sessions",
+    "_heart_samples",
+    "_body_samples",
+    "_all_samples",
+)
+_NIGHT_STORE_VERSION = 1
 
 
 class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -74,6 +83,11 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._burst_remaining = 0
         self._ota_active = False
         self._ble_lock = asyncio.Lock()
+        self._nights: list[dict[str, Any]] = []
+        self._journal_loaded = False
+        self._night_store: Store[dict[str, Any]] = Store(
+            hass, _NIGHT_STORE_VERSION, f"{DOMAIN}_{self.address}_nights"
+        )
         minutes, night = resolve_scan_interval_minutes(
             dt_util.now(),
             day_minutes=self.day_minutes,
@@ -385,7 +399,60 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return dict(self.data or {})
             return await self._async_poll_locked()
 
+    async def async_load_journal(self) -> None:
+        """Restore persisted night summaries used for averages and recovery baselines."""
+        if self._journal_loaded:
+            return
+        stored = await self._night_store.async_load()
+        nights = (stored or {}).get("nights") or []
+        self._nights = [row for row in nights if isinstance(row, dict)]
+        self._journal_loaded = True
+
+    def _strip_score_internals(self, data: dict[str, Any]) -> dict[str, Any]:
+        for key in _SCORE_INTERNAL_KEYS:
+            data.pop(key, None)
+        return data
+
+    async def _apply_scores(self, data: dict[str, Any]) -> dict[str, Any]:
+        await self.async_load_journal()
+        sessions = data.get("_sleep_sessions") or []
+        scored = score_nights(
+            sessions,
+            journal=self._nights,
+            heart_samples=data.get("_heart_samples"),
+            body_samples=data.get("_body_samples"),
+            all_samples=data.get("_all_samples"),
+        )
+        self._strip_score_internals(data)
+        if scored.get("nights"):
+            self._nights = scored["nights"]
+            await self._night_store.async_save({"nights": self._nights})
+        for key in (
+            "sleep_score",
+            "recovery_score",
+            "sleep_avg_7d",
+            "sleep_avg_14d",
+            "overnight_rhr",
+            "overnight_hrv",
+            "score_extra",
+            "recovery_extra",
+        ):
+            if key in scored:
+                data[key] = scored[key]
+        if scored.get("sleep_score") is not None:
+            _LOGGER.info(
+                "scores sleep=%s recovery=%s avg7=%s rhr=%s hrv=%s nights=%s",
+                scored.get("sleep_score"),
+                scored.get("recovery_score"),
+                scored.get("sleep_avg_7d"),
+                scored.get("overnight_rhr"),
+                scored.get("overnight_hrv"),
+                (scored.get("score_extra") or {}).get("nights_used"),
+            )
+        return data
+
     async def _async_poll_locked(self) -> dict[str, Any]:
+        await self.async_load_journal()
         quick = self._quick_first
         ble_rssi: int | None = None
         ble_source: str | None = None
@@ -430,6 +497,11 @@ class YcbtRingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._apply_schedule(failed=False)
         data = merge_sync_state(self.data, fresh)
+        try:
+            data = await self._apply_scores(data)
+        except Exception:  # noqa: BLE001 — keep last-good metrics if scoring fails
+            _LOGGER.exception("score failed address=%s", self.address)
+            self._strip_score_internals(data)
         data["debug_sync_ok"] = True
         data["debug_last_error"] = None
         self._attach_radio(data, ble_rssi=ble_rssi, ble_source=ble_source)

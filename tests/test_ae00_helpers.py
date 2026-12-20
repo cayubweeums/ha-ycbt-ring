@@ -191,6 +191,19 @@ def _load_with_ha_stubs(monkeypatch, module_name: str):
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_dr = types.ModuleType("homeassistant.helpers.device_registry")
     ha_dr.format_mac = lambda addr: addr.lower()
+    ha_storage = types.ModuleType("homeassistant.helpers.storage")
+
+    class _FakeStore:
+        def __init__(self, *args, **kwargs):
+            self._data = None
+
+        async def async_load(self):
+            return self._data
+
+        async def async_save(self, data):
+            self._data = data
+
+    ha_storage.Store = _FakeStore
     ha_uc = types.ModuleType("homeassistant.helpers.update_coordinator")
 
     class _FakeCoordinator:
@@ -231,6 +244,7 @@ def _load_with_ha_stubs(monkeypatch, module_name: str):
         "homeassistant.core": ha_core,
         "homeassistant.helpers": ha_helpers,
         "homeassistant.helpers.device_registry": ha_dr,
+        "homeassistant.helpers.storage": ha_storage,
         "homeassistant.helpers.update_coordinator": ha_uc,
         "homeassistant.util": ha_util,
         "homeassistant.util.dt": ha_dt,
@@ -250,8 +264,15 @@ def _load_with_ha_stubs(monkeypatch, module_name: str):
         const_spec.loader.exec_module(const_mod)
         sync_stub = types.ModuleType("ycbt_ring_stub.sync")
         sync_stub.collect_metrics = None
+        scoring_spec = importlib.util.spec_from_file_location(
+            "ycbt_ring_stub.scoring", _ROOT / "scoring.py"
+        )
+        assert scoring_spec and scoring_spec.loader
+        scoring_mod = importlib.util.module_from_spec(scoring_spec)
+        scoring_spec.loader.exec_module(scoring_mod)
         stubs["ycbt_ring_stub.const"] = const_mod
         stubs["ycbt_ring_stub.sync"] = sync_stub
+        stubs["ycbt_ring_stub.scoring"] = scoring_mod
 
     for key, mod in stubs.items():
         monkeypatch.setitem(sys.modules, key, mod)
