@@ -28,6 +28,10 @@ Requires Home Assistant **2026.11+** (Marketplace replaced HACS).
 | Steps | history ALL |
 | Heart rate / SpO₂ / BP / HRV | last valid history; live measure overrides when it succeeds (HRV live only if history missed it) |
 | Sleep duration / start / end | last **completed** SLEEP history session (`end > start`) via `0x0504` |
+| Sleep score | 0–100 from last night duration, efficiency, WASO, awakenings, light stage weight, and bedtime regularity |
+| Recovery score | 0–100 overnight recovery vs personal rolling baseline (RHR + HRV index + sleep); stays sleep-backed until 7 valid nights |
+| Sleep average 7 / 14 days | rolling mean of completed-night duration hours |
+| Overnight resting HR / HRV | lowest 30-min overnight HR average and median overnight HRV index from HEART/BODY history |
 | Sleep stage / stage code | optional mid-sleep stage from GetDeviceLog `0x0208` when firmware emits `S:2`…`S:6` (custom FW); **stock stays unknown** — not required |
 | Debug device log * | last GetDeviceLog pull ok + line count (diagnostic) |
 | Debug sleep * | in-progress / experimental SLEEP fields (`end <= start`) + history byte counts |

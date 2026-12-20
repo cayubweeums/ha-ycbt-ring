@@ -70,6 +70,42 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
+        key="sleep_score",
+        translation_key="sleep_score",
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="recovery_score",
+        translation_key="recovery_score",
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="sleep_avg_7d",
+        translation_key="sleep_avg_7d",
+        native_unit_of_measurement=UnitOfTime.HOURS,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="sleep_avg_14d",
+        translation_key="sleep_avg_14d",
+        native_unit_of_measurement=UnitOfTime.HOURS,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="overnight_rhr",
+        translation_key="overnight_rhr",
+        native_unit_of_measurement="bpm",
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="overnight_hrv",
+        translation_key="overnight_hrv",
+        native_unit_of_measurement="ms",
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
         key="sleep_duration_hours",
         translation_key="sleep_duration_hours",
         native_unit_of_measurement=UnitOfTime.HOURS,
@@ -246,6 +282,10 @@ class YcbtRingSensor(CoordinatorEntity[YcbtRingCoordinator], SensorEntity):
         self._attr_native_value = data.get(key)
         if key == "sleep_duration_hours":
             self._attr_extra_state_attributes = data.get("sleep_extra") or {}
+        elif key == "sleep_score":
+            self._attr_extra_state_attributes = data.get("score_extra") or {}
+        elif key == "recovery_score":
+            self._attr_extra_state_attributes = data.get("recovery_extra") or {}
         elif key == "sleep_stage":
             attrs: dict[str, Any] = {}
             if data.get("sleep_stage_code") is not None:

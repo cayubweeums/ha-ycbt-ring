@@ -283,6 +283,7 @@ async def collect_metrics(
             if name == "SLEEP":
                 sessions = decoded_hist.get("sleep_sessions") or []
                 state.update(sleep_state_from_sessions(sessions))
+                state["_sleep_sessions"] = sessions
                 state["debug_sleep_history_bytes"] = len(buf)
                 fp = sleep_fingerprint(state)
                 sleep_changed = prior_sleep_fingerprint is None or fp != prior_sleep_fingerprint
@@ -309,6 +310,7 @@ async def collect_metrics(
                         _LOGGER.debug("SLEEP session[%s].segments=%s", i, sess.get("segments"))
             elif name == "ALL":
                 all_totals.extend(decoded_hist.get("steps_day_totals") or [])
+                state["_all_samples"] = decoded_hist.get("samples") or []
                 _LOGGER.info("ALL records=%s last_valid=%s", decoded_hist.get("records"), decoded_hist.get("last_valid"))
                 _apply_history_vitals(state, name, decoded_hist)
             elif name == "SPORT":
@@ -322,6 +324,10 @@ async def collect_metrics(
                     decoded_hist.get("last_valid"),
                     decoded_hist.get("decode_error"),
                 )
+                if name == "HEART":
+                    state["_heart_samples"] = decoded_hist.get("samples") or []
+                elif name == "BODY":
+                    state["_body_samples"] = decoded_hist.get("samples") or []
                 _apply_history_vitals(state, name, decoded_hist)
 
         if all_totals or sport_buckets:
@@ -438,7 +444,14 @@ async def collect_metrics(
     summary = {
         k: v
         for k, v in state.items()
-        if k not in ("sleep_extra", "debug_sleep_extra")
+        if k not in (
+            "sleep_extra",
+            "debug_sleep_extra",
+            "_sleep_sessions",
+            "_heart_samples",
+            "_body_samples",
+            "_all_samples",
+        )
     }
     _LOGGER.info("sync complete %s", summary)
     return state
