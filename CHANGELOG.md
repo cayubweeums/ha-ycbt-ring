@@ -1,3 +1,9 @@
+## [0.3.0](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.2.2...v0.3.0) (2026-12-20)
+
+### Features
+
+* add sleep score, recovery, and historic sleep averages ([#17](https://github.com/cayubweeums/ha-ycbt-ring/issues/17)) ([35227ae](https://github.com/cayubweeums/ha-ycbt-ring/commit/35227ae000e68b63e94012e56827c6f6931580a7))
+
 ## [0.2.2](https://github.com/cayubweeums/ha-ycbt-ring/compare/v0.2.1...v0.2.2) (2026-12-16)
 
 ### Bug Fixes
